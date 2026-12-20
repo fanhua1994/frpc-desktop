@@ -181,6 +181,8 @@ class ProxyManager:
         self._row_data = {}
         self._render_sig = None
         self._stats_labels = {}
+        self._hovered_name = None
+        self._hover_sync_id = None
 
     # ------------------------------------------------------------------
     # 工具
@@ -202,6 +204,8 @@ class ProxyManager:
     def on_page_hidden(self):
         """离开代理页时清理状态"""
         self._cancel_status_settle_refresh()
+        self._cancel_hover_sync()
+        self._hovered_name = None
         self.list_frame = None
         self.rows_container = None
         self.selected_name = None
@@ -470,6 +474,8 @@ class ProxyManager:
                     pass
 
     def _render_rows(self, items):
+        self._cancel_hover_sync()
+        self._hovered_name = None
         for widget in self.rows_container.winfo_children():
             widget.destroy()
         self._rows = {}
@@ -487,6 +493,7 @@ class ProxyManager:
             self._build_row(item)
         self._repaint_rows()
         self._scroll.canvas.yview_moveto(0)
+        self._schedule_hover_sync()
 
     def _build_empty_state(self):
         holder = tk.Frame(self.rows_container, bg=COLORS["surface"])
@@ -533,13 +540,18 @@ class ProxyManager:
         wrapper = tk.Frame(self.rows_container, bg=surface)
         wrapper.pack(fill=tk.X)
 
-        row = tk.Frame(wrapper, bg=surface, height=56)
+        # 不能给 row 设置 height：其子控件用 grid 布局，行高由内容决定；
+        # 一旦带 -height，悬停时 configure(bg=...) 会让 Tk 按该高度重新请求
+        # 几何尺寸（28 ↔ 56 来回跳），导致整行与行间分割线上下闪动。
+        row = tk.Frame(wrapper, bg=surface)
         row.pack(fill=tk.X, padx=(2, 6))
-        row.pack_propagate(False)
         row.grid_rowconfigure(0, weight=1)
         self._configure_columns(row)
 
-        bg_widgets = [wrapper, row]
+        # 注意：wrapper 是行间分割线 Frame 的父窗口，必须保持底色不变。
+        # 若把 wrapper 也纳入悬停重绘，Windows 下父窗口刷底色时会短暂盖住
+        # 子窗口分割线（子窗口背景未变不会主动重绘），表现为行间线条闪动。
+        bg_widgets = [row]
 
         name_label = tk.Label(
             row,
@@ -655,8 +667,8 @@ class ProxyManager:
             widget.bind("<Button-1>", lambda e, n=name: self._select(n), add="+")
             widget.bind("<Double-1>", lambda e, n=name: self._edit_by_name(n), add="+")
             widget.bind("<Button-3>", lambda e, n=name: self._on_row_context(n, e), add="+")
-            widget.bind("<Enter>", lambda e, n=name: self._hover_in(n), add="+")
-            widget.bind("<Leave>", lambda e, n=name: self._hover_out(n), add="+")
+            widget.bind("<Enter>", self._schedule_hover_sync, add="+")
+            widget.bind("<Leave>", self._schedule_hover_sync, add="+")
 
     def _paint_row(self, name, color):
         record = self._rows.get(name)
@@ -673,58 +685,89 @@ class ProxyManager:
             except tk.TclError:
                 pass
 
+    def _row_color(self, name):
+        if name == self.selected_name:
+            return COLORS["primary_soft"]
+        if name == self._hovered_name:
+            return "#F8FAFC"
+        return COLORS["surface"]
+
+    def _refresh_row(self, name):
+        record = self._rows.get(name)
+        if not record:
+            return
+        record["hover"] = (name == self._hovered_name)
+        self._paint_row(name, self._row_color(name))
+
     def _repaint_rows(self):
         for name in self._rows:
-            color = COLORS["primary_soft"] if name == self.selected_name else COLORS["surface"]
-            self._paint_row(name, color)
+            self._refresh_row(name)
 
     def _select(self, name):
         if name == self.selected_name or name not in self._rows:
             return
         previous = self.selected_name
         self.selected_name = name
-        if previous in self._rows:
-            self._rows[previous]["hover"] = False
-            self._paint_row(previous, COLORS["surface"])
-        self._paint_row(name, COLORS["primary_soft"])
+        for target in (previous, name):
+            if target:
+                self._refresh_row(target)
 
-    def _hover_in(self, name):
-        record = self._rows.get(name)
-        if not record or self.selected_name == name or record["hover"]:
-            return
-        record["hover"] = True
-        self._paint_row(name, "#F8FAFC")
-
-    def _hover_out(self, name):
-        record = self._rows.get(name)
-        if not record or not record["hover"]:
-            return
-        self.parent_window.after(25, lambda: self._hover_check(name))
-
-    def _hover_check(self, name):
-        record = self._rows.get(name)
-        if not record:
+    def _cancel_hover_sync(self):
+        after_id = self._hover_sync_id
+        self._hover_sync_id = None
+        if not after_id:
             return
         try:
-            wrapper = record["wrapper"]
-            if not wrapper.winfo_exists():
-                return
-            x, y = wrapper.winfo_pointerxy()
-            widget = wrapper.winfo_containing(x, y)
-            inside = False
-            cur = widget
-            while cur is not None:
-                if cur is wrapper:
-                    inside = True
-                    break
-                cur = getattr(cur, "master", None)
-            if inside:
-                return
+            self.parent_window.after_cancel(after_id)
         except Exception:
             pass
-        record["hover"] = False
-        color = COLORS["primary_soft"] if self.selected_name == name else COLORS["surface"]
-        self._paint_row(name, color)
+
+    def _schedule_hover_sync(self, _event=None):
+        """合并连续的 Enter/Leave，统一按指针实际位置同步悬停行。
+
+        原生 Tk 控件重绘背景时会额外派发 Enter/Leave 事件，
+        若按事件逐个切换悬停行，高亮会在相邻行之间来回跳动产生抖动。
+        """
+        if self._hover_sync_id is not None:
+            return
+        try:
+            self._hover_sync_id = self.parent_window.after_idle(self._sync_hover_from_pointer)
+        except tk.TclError:
+            self._hover_sync_id = None
+
+    def _sync_hover_from_pointer(self):
+        self._hover_sync_id = None
+        if not self._page_alive():
+            return
+        try:
+            x, y = self.parent_window.winfo_pointerxy()
+            under = self.parent_window.winfo_containing(x, y)
+        except tk.TclError:
+            return
+        hovered = None
+        if under is not None:
+            for name in list(self._rows.keys()):
+                record = self._rows.get(name)
+                if not record:
+                    continue
+                try:
+                    wrapper = record["wrapper"]
+                    if not wrapper.winfo_exists():
+                        continue
+                    left = wrapper.winfo_rootx()
+                    top = wrapper.winfo_rooty()
+                    if left <= x < left + wrapper.winfo_width() and top <= y < top + wrapper.winfo_height():
+                        hovered = name
+                        break
+                except tk.TclError:
+                    continue
+        if hovered == self._hovered_name:
+            return
+        previous = self._hovered_name
+        self._hovered_name = hovered
+        for target in (previous, hovered):
+            if target:
+                self._refresh_row(target)
 
     # ------------------------------------------------------------------
     # 选中项操作
