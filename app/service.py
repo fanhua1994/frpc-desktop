@@ -3,11 +3,45 @@ import subprocess
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk, messagebox
-from .setting import check_frpc_config, show_settings_window, get_frpc_exe_path, load_frpc_toml
+import tkinter.font as tkfont
+from tkinter import messagebox
+
+from .setting import (
+    check_frpc_config,
+    load_frpc_toml,
+    get_frpc_exe_path,
+    show_settings_window,
+)
 from .proxy import ProxyManager
 from .log import LogManager
-from .theme import COLORS, FONT_SMALL, FONT_UI, NavButton, apply_theme, create_card
+from .theme import (
+    COLORS,
+    FONT_BODY,
+    FONT_BODY_BOLD,
+    FONT_DISPLAY,
+    FONT_FAMILY,
+    FONT_SECTION,
+    FONT_SMALL,
+    FONT_SMALL_BOLD,
+    FONT_TINY,
+    FONT_TINY_BOLD,
+    FONT_TITLE,
+    TONES,
+    apply_theme,
+)
+from .widgets import (
+    Button,
+    Card,
+    IndeterminateBar,
+    NavItem,
+    Pill,
+    icon_label,
+    icon_photo,
+    reset_caches,
+    rounded_photo,
+    logo_photo,
+    show_toast,
+)
 from .util import (
     FRPC_TOML_DISPLAY,
     FRPC_TOML_FILE,
@@ -29,26 +63,28 @@ PROCESS_MONITOR_INTERVAL_MS = 30_000
 SERVICE_OP_TIMEOUT_MS = 10_000
 SERVICE_OP_TIMEOUT_SEC = SERVICE_OP_TIMEOUT_MS / 1000
 
+SIDEBAR_WIDTH = 236
+
 
 class MainWindow:
     def __init__(self, root):
         self.root = root
         self.root.title(APP_NAME)
-        self.root.geometry("980x640")
-        self.root.minsize(880, 560)
+        self.root.geometry("1060x700")
+        self.root.minsize(1060, 690)
         apply_theme(self.root)
         self.root.configure(bg=COLORS["bg"])
 
         main_container = tk.Frame(root, bg=COLORS["bg"])
         main_container.pack(fill=tk.BOTH, expand=True)
 
-        self.menu_frame = tk.Frame(main_container, width=220, bg=COLORS["sidebar"])
+        self.menu_frame = tk.Frame(main_container, width=SIDEBAR_WIDTH, bg=COLORS["sidebar"])
         self.menu_frame.pack(side=tk.LEFT, fill=tk.Y)
         self.menu_frame.pack_propagate(False)
 
         self.content_frame = tk.Frame(main_container, bg=COLORS["bg"])
         self.content_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        
+
         # 初始化内容区域和进程对象（需要在 init_menu 之前初始化）
         self.current_page = None
         self.frpc_process = None  # FRPC 进程对象
@@ -57,283 +93,828 @@ class MainWindow:
         self._service_op_after_id = None
         self._service_op_id = 0
         self._service_op_kind = None
-        
+
+        # 页面控件引用
+        self.status_label = None
+        self.status_hint = None
+        self.status_icon = None
+        self.hero_pill = None
+        self.progress_frame = None
+        self.progress_bar = None
+        self.progress_label = None
+        self.start_button = None
+        self.stop_button = None
+        self._hero_buttons = None
+        self._hero_imgs = []
+        self._ov_labels = {}
+        self._side_dot = None
+        self._side_status_text = None
+        self._side_server_text = None
+        self._settings_nav_index = None
+
         # 初始化菜单
         self.init_menu()
-        
+
         # 初始化代理管理器
-        self.proxy_manager = ProxyManager(self.root, self.content_frame, self.refresh_proxy_callback)
-        
+        self.proxy_manager = ProxyManager(
+            self.root,
+            self.content_frame,
+            self.refresh_proxy_callback,
+            toast_callback=self.toast,
+        )
+
         # 初始化日志管理器
         self.log_manager = LogManager(self.root, self.content_frame)
-        
+
         self.show_status_page()
-        
+
         # 延迟检测已运行的进程（等待 UI 创建完成，在后台线程中执行避免阻塞）
         self.root.after(100, lambda: self.detect_existing_frpc_process_async())
         # 每 30 秒监听一次 frpc 进程，存在/退出时刷新 UI
         self.start_process_monitor()
-        
+
         # 绑定窗口关闭事件，确保进程被清理
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
-    
+
+    # ------------------------------------------------------------------
+    # 通用
+    # ------------------------------------------------------------------
+    def toast(self, message, kind="success"):
+        """在窗口右下角显示轻量提示"""
+        return show_toast(self.root, message, kind=kind)
+
     def refresh_proxy_callback(self):
         """代理刷新回调"""
-        if hasattr(self, 'proxy_manager'):
+        if hasattr(self, "proxy_manager"):
             self.proxy_manager.refresh_proxy_list()
-    
+        if self.current_page == "status":
+            self._refresh_overview()
+
+    def _build_page(self, title, subtitle):
+        """构建页面骨架：标题区 + 返回页面内容容器"""
+        page = tk.Frame(self.content_frame, bg=COLORS["bg"])
+        page.pack(fill=tk.BOTH, expand=True, padx=28, pady=(22, 24))
+
+        header = tk.Frame(page, bg=COLORS["bg"])
+        header.pack(fill=tk.X)
+
+        title_box = tk.Frame(header, bg=COLORS["bg"])
+        title_box.pack(side=tk.LEFT)
+        tk.Label(
+            title_box,
+            text=title,
+            font=FONT_TITLE,
+            bg=COLORS["bg"],
+            fg=COLORS["text"],
+            anchor="w",
+        ).pack(anchor=tk.W)
+        tk.Label(
+            title_box,
+            text=subtitle,
+            font=FONT_SMALL,
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            anchor="w",
+        ).pack(anchor=tk.W, pady=(3, 0))
+
+        actions = tk.Frame(header, bg=COLORS["bg"])
+        actions.pack(side=tk.RIGHT, anchor=tk.E)
+        return page, actions
+
+    # ------------------------------------------------------------------
+    # 侧边栏
+    # ------------------------------------------------------------------
     def init_menu(self):
         """初始化左侧菜单"""
         brand = tk.Frame(self.menu_frame, bg=COLORS["sidebar"])
-        brand.pack(fill=tk.X, padx=20, pady=(28, 18))
+        brand.pack(fill=tk.X, padx=20, pady=(24, 18))
+
+        logo = tk.Label(brand, image=logo_photo(42), bg=COLORS["sidebar"], bd=0)
+        logo.image = logo_photo(42)
+        logo.pack(side=tk.LEFT)
+
+        brand_text = tk.Frame(brand, bg=COLORS["sidebar"])
+        brand_text.pack(side=tk.LEFT, padx=(11, 0))
         tk.Label(
-            brand,
-            text=APP_NAME,
-            font=("Microsoft YaHei UI", 14, "bold"),
+            brand_text,
+            text="FRPC Desktop",
+            font=(FONT_FAMILY, 13, "bold"),
             bg=COLORS["sidebar"],
-            fg="#ffffff",
+            fg="#FFFFFF",
             anchor="w",
-        ).pack(fill=tk.X)
+        ).pack(anchor=tk.W)
         tk.Label(
-            brand,
-            text="内网穿透桌面客户端",
-            font=FONT_SMALL,
+            brand_text,
+            text="内网穿透控制台",
+            font=FONT_TINY,
             bg=COLORS["sidebar"],
             fg=COLORS["sidebar_muted"],
             anchor="w",
-        ).pack(fill=tk.X, pady=(4, 0))
+        ).pack(anchor=tk.W, pady=(2, 0))
 
-        tk.Frame(self.menu_frame, bg="#2a3040", height=1).pack(fill=tk.X, padx=16, pady=(0, 12))
+        tk.Frame(self.menu_frame, bg=COLORS["sidebar_border"], height=1).pack(
+            fill=tk.X, padx=18, pady=(0, 16)
+        )
+
+        tk.Label(
+            self.menu_frame,
+            text="工作台",
+            font=(FONT_FAMILY, 8, "bold"),
+            bg=COLORS["sidebar"],
+            fg=COLORS["sidebar_muted"],
+            anchor="w",
+        ).pack(fill=tk.X, padx=24, pady=(0, 8))
 
         menu_items = [
-            ("服务", self.show_status_page),
-            ("代理", self.show_proxy_page),
-            ("日志", self.show_log_page),
-            ("设置", self.show_settings_page),
+            ("服务总览", "activity", self.show_status_page),
+            ("代理管理", "layers", self.show_proxy_page),
+            ("运行日志", "terminal", self.show_log_page),
+            ("设置", "sliders", self.show_settings_page),
         ]
 
         self.menu_buttons = []
-        for text, command in menu_items:
-            btn = NavButton(self.menu_frame, text, command)
-            btn.pack(fill=tk.X, padx=8, pady=2)
+        for text, icon, command in menu_items:
+            btn = NavItem(self.menu_frame, text, icon, command)
+            btn.pack(fill=tk.X, padx=10, pady=2)
             self.menu_buttons.append(btn)
 
+        # 底部版本信息
         version_label = tk.Label(
             self.menu_frame,
             text=get_version_detail_display(),
-            font=FONT_SMALL,
+            font=FONT_TINY,
             bg=COLORS["sidebar"],
             fg=COLORS["sidebar_muted"],
             justify=tk.CENTER,
         )
-        version_label.pack(side=tk.BOTTOM, pady=18)
+        version_label.pack(side=tk.BOTTOM, pady=(0, 16))
 
-        self.update_proxy_menu_state()
-        self.update_settings_menu_state()
-    
-    def clear_content(self):
-        """清空右侧内容区域"""
-        # 停止日志自动刷新
-        if hasattr(self, 'log_manager'):
-            self.log_manager.stop_auto_refresh()
-        
-        for widget in self.content_frame.winfo_children():
-            widget.destroy()
-    
-    def show_status_page(self):
-        """显示状态页面"""
-        self.clear_content()
-        self.current_page = "status"
-        
-        # 更新菜单按钮状态
-        self.update_menu_highlight(0)
-        
-        status_frame = tk.Frame(self.content_frame, bg=COLORS["bg"])
-        status_frame.pack(fill=tk.BOTH, expand=True, padx=28, pady=24)
+        # 底部状态卡片
+        status_card = Card(
+            self.menu_frame,
+            bg="#121E34",
+            page_bg=COLORS["sidebar"],
+            border=COLORS["sidebar_border"],
+            radius=12,
+            padding=(14, 12),
+            autosize=True,
+        )
+        status_card.pack(side=tk.BOTTOM, fill=tk.X, padx=14, pady=(0, 12))
+        body = status_card.body
 
-        version_card, version_body = create_card(status_frame, padding=16)
-        version_card.pack(fill=tk.X, pady=(0, 16))
-        version_row = tk.Frame(version_body, bg=COLORS["card"])
-        version_row.pack(fill=tk.X)
-        tk.Label(
-            version_row,
-            text=get_version_display(),
-            font=("Microsoft YaHei UI", 16, "bold"),
-            bg=COLORS["card"],
-            fg=COLORS["accent"],
+        top_row = tk.Frame(body, bg="#121E34")
+        top_row.pack(fill=tk.X)
+        self._side_dot = tk.Canvas(
+            top_row, width=10, height=10, bg="#121E34", highlightthickness=0, bd=0
+        )
+        self._side_dot.pack(side=tk.LEFT)
+        self._draw_dot(self._side_dot, TONES["muted"]["dot"])
+        self._side_status_text = tk.Label(
+            top_row,
+            text="服务未启动",
+            font=FONT_SMALL_BOLD,
+            bg="#121E34",
+            fg="#FFFFFF",
             anchor="w",
-        ).pack(side=tk.LEFT)
-        released_at = get_release_time_display()
-        release_text = f"发布于 {released_at}" if released_at else "开发运行（尚未写入发布时间）"
-        tk.Label(
-            version_row,
-            text=release_text,
-            font=FONT_UI,
-            bg=COLORS["card"],
-            fg=COLORS["muted"],
-            anchor="e",
-        ).pack(side=tk.RIGHT)
-
-        ttk.Label(status_frame, text="服务状态", style="Title.TLabel").pack(anchor=tk.W)
-        ttk.Label(
-            status_frame,
-            text="启动或停止 FRPC，并查看当前运行情况",
-            style="Muted.TLabel",
-        ).pack(anchor=tk.W, pady=(4, 18))
-
-        card_wrap, info_frame = create_card(status_frame, padding=28)
-        card_wrap.pack(fill=tk.BOTH, expand=True)
-
-        header = tk.Frame(info_frame, bg=COLORS["card"])
-        header.pack(fill=tk.X)
-
-        self.status_dot = tk.Canvas(
-            header, width=14, height=14, bg=COLORS["card"], highlightthickness=0
         )
-        self.status_dot.pack(side=tk.LEFT)
-        self._draw_status_dot(COLORS["muted"])
+        self._side_status_text.pack(side=tk.LEFT, padx=(8, 0))
 
-        self.status_label = tk.Label(
-            header,
-            text="未启动",
-            font=("Microsoft YaHei UI", 18, "bold"),
-            bg=COLORS["card"],
-            fg=COLORS["text"],
-        )
-        self.status_label.pack(side=tk.LEFT, padx=(10, 0))
-
-        self.status_hint = tk.Label(
-            info_frame,
-            text="服务尚未运行，配置完成后即可启动。",
-            font=FONT_UI,
-            bg=COLORS["card"],
-            fg=COLORS["muted"],
+        self._side_server_text = tk.Label(
+            body,
+            text="—",
+            font=FONT_TINY,
+            bg="#121E34",
+            fg=COLORS["sidebar_muted"],
             anchor="w",
             justify=tk.LEFT,
         )
-        self.status_hint.pack(fill=tk.X, pady=(12, 0))
+        self._side_server_text.pack(fill=tk.X, pady=(7, 0))
 
-        self.progress_frame = tk.Frame(info_frame, bg=COLORS["card"])
-        self.progress_bar = ttk.Progressbar(
-            self.progress_frame,
-            mode="indeterminate",
-            length=280,
+        self.update_proxy_menu_state()
+        self.update_settings_menu_state()
+        self._update_sidebar_server()
+
+    @staticmethod
+    def _draw_dot(canvas, color):
+        if canvas is None:
+            return
+        canvas.delete("all")
+        canvas.create_oval(1, 1, 9, 9, fill=color, outline=color)
+
+    def _update_sidebar_status(self, title, tone):
+        if self._side_status_text is not None:
+            try:
+                self._side_status_text.config(text=title)
+            except tk.TclError:
+                pass
+        self._draw_dot(self._side_dot, TONES.get(tone, TONES["muted"])["dot"])
+
+    def _update_sidebar_server(self):
+        if self._side_server_text is None:
+            return
+        config = load_frpc_toml() or {}
+        addr = config.get("server_addr") or "未配置服务器"
+        port = config.get("server_port") or ""
+        text = f"{addr}:{port}" if port else str(addr)
+        try:
+            self._side_server_text.config(text=text)
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------------
+    # 页面切换
+    # ------------------------------------------------------------------
+    def clear_content(self):
+        """清空右侧内容区域"""
+        # 停止日志自动刷新
+        if hasattr(self, "log_manager"):
+            self.log_manager.stop_auto_refresh()
+        # 停止代理页轮询
+        if hasattr(self, "proxy_manager"):
+            self.proxy_manager.on_page_hidden()
+
+        for widget in self.content_frame.winfo_children():
+            widget.destroy()
+
+        self.status_label = None
+        self.status_hint = None
+        self.status_icon = None
+        self.hero_pill = None
+        self.progress_frame = None
+        self.progress_bar = None
+        self.progress_label = None
+        self.start_button = None
+        self.stop_button = None
+        self._hero_buttons = None
+        self._hero_imgs = []
+        self._ov_labels = {}
+        self.settings_quick_button = None
+
+    def show_status_page(self):
+        """显示服务总览页面"""
+        self.clear_content()
+        self.current_page = "status"
+        self.update_menu_highlight(0)
+
+        page, actions = self._build_page(
+            "服务总览", "管理 FRPC 服务运行状态与基础连接信息"
         )
+        version_pill = Pill(
+            actions,
+            text=get_version_display(),
+            fg=COLORS["primary"],
+            bg=COLORS["primary_soft"],
+            surface=COLORS["bg"],
+            font=FONT_SMALL_BOLD,
+        )
+        version_pill.pack(side=tk.RIGHT)
+
+        body = tk.Frame(page, bg=COLORS["bg"])
+        body.pack(fill=tk.BOTH, expand=True, pady=(18, 0))
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_columnconfigure(1, weight=0, minsize=272)
+        body.grid_rowconfigure(0, weight=1)
+
+        left = tk.Frame(body, bg=COLORS["bg"])
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
+        left.grid_columnconfigure(0, weight=1)
+        left.grid_rowconfigure(0, weight=1)
+
+        right = tk.Frame(body, bg=COLORS["bg"])
+        right.grid(row=0, column=1, sticky="nsew")
+
+        self._build_hero_card(left)
+        self._build_overview_card(left)
+        self._build_version_card(right)
+        self._build_tips_card(right)
+        self._build_actions_card(right)
+
+        # 根据实际服务状态更新 UI
+        self.update_status_ui()
+        self._refresh_overview()
+        self._update_sidebar_server()
+
+    def _build_hero_card(self, parent):
+        hero = Card(parent, padding=(24, 18))
+        hero.grid(row=0, column=0, sticky="nsew")
+        body = hero.body
+
+        top = tk.Frame(body, bg=COLORS["surface"])
+        top.pack(fill=tk.X)
+        tk.Label(
+            top,
+            text="运行状态",
+            font=FONT_SECTION,
+            bg=COLORS["surface"],
+            fg=COLORS["text_secondary"],
+        ).pack(side=tk.LEFT)
+        self.hero_pill = Pill(
+            top,
+            text="未启动",
+            fg=TONES["muted"]["fg"],
+            bg=TONES["muted"]["soft"],
+            dot=TONES["muted"]["dot"],
+            surface=COLORS["surface"],
+        )
+        self.hero_pill.pack(side=tk.RIGHT)
+
+        # 中央状态区
+        center = tk.Frame(body, bg=COLORS["surface"])
+        center.pack(expand=True)
+
+        self.status_icon = tk.Canvas(
+            center, width=94, height=94, bg=COLORS["surface"], highlightthickness=0, bd=0
+        )
+        self.status_icon.pack()
+        self._draw_hero_icon("muted")
+
+        self.status_label = tk.Label(
+            center,
+            text="服务未启动",
+            font=FONT_DISPLAY,
+            bg=COLORS["surface"],
+            fg=COLORS["text"],
+        )
+        self.status_label.pack(pady=(14, 0))
+
+        self.status_hint = tk.Label(
+            center,
+            text="配置完成后即可启动服务，开始内网穿透。",
+            font=FONT_SMALL,
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            wraplength=380,
+            justify=tk.CENTER,
+        )
+        self.status_hint.pack(pady=(6, 0))
+
+        # 加载状态（默认隐藏）
+        self.progress_frame = tk.Frame(center, bg=COLORS["surface"])
         self.progress_label = tk.Label(
             self.progress_frame,
             text="处理中...",
-            font=FONT_UI,
-            bg=COLORS["card"],
+            font=FONT_SMALL,
+            bg=COLORS["surface"],
             fg=COLORS["muted"],
         )
+        self.progress_label.pack()
+        self.progress_bar = IndeterminateBar(
+            self.progress_frame, surface=COLORS["surface"], width=220, height=6
+        )
+        self.progress_bar.pack(pady=(8, 0))
 
-        button_frame = tk.Frame(info_frame, bg=COLORS["card"])
-        button_frame.pack(pady=(28, 0), anchor=tk.W)
-
-        self.start_button = ttk.Button(
-            button_frame,
+        # 操作按钮
+        self._hero_buttons = tk.Frame(body, bg=COLORS["surface"])
+        self._hero_buttons.pack(anchor=tk.CENTER, pady=(18, 6))
+        self.start_button = Button(
+            self._hero_buttons,
             text="启动服务",
+            icon="play",
+            style="primary",
+            size="lg",
+            width=152,
+            surface=COLORS["surface"],
             command=self.start_frpc,
-            style="Accent.TButton",
         )
-        self.start_button.pack(side=tk.LEFT, padx=(0, 10))
-
-        self.stop_button = ttk.Button(
-            button_frame,
+        self.stop_button = Button(
+            self._hero_buttons,
             text="停止服务",
+            icon="stop",
+            style="danger-soft",
+            size="lg",
+            width=152,
+            surface=COLORS["surface"],
             command=self.stop_frpc,
-            style="Danger.TButton",
-            state=tk.DISABLED,
         )
-        self.stop_button.pack(side=tk.LEFT)
-        
-        # 根据实际服务状态更新 UI
-        self.update_status_ui()
-    
+        # 启动 / 停止按钮默认只显示一个
+        self._show_action_button("start")
+
+    def _show_action_button(self, mode):
+        """启动 / 停止按钮二选一显示，并同步可用状态。
+
+        mode: "start" 显示启动按钮；"start_disabled" 显示禁用的启动按钮；
+              "stop" 显示停止按钮；"stop_disabled" 显示禁用的停止按钮。
+        """
+        start = self.start_button
+        stop = self.stop_button
+        if start is None or stop is None:
+            return
+        try:
+            if mode in ("start", "start_disabled"):
+                stop.pack_forget()
+                start.config(state=tk.NORMAL if mode == "start" else tk.DISABLED)
+                if not start.winfo_ismapped():
+                    start.pack(side=tk.LEFT)
+            else:
+                start.pack_forget()
+                stop.config(state=tk.NORMAL if mode == "stop" else tk.DISABLED)
+                if not stop.winfo_ismapped():
+                    stop.pack(side=tk.LEFT)
+        except tk.TclError:
+            pass
+
+    def _draw_hero_icon(self, tone):
+        if self.status_icon is None:
+            return
+        t = TONES.get(tone, TONES["muted"])
+        try:
+            if not self.status_icon.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self.status_icon.delete("all")
+        self._hero_imgs = []
+        circle = rounded_photo(94, 94, 47, fill=t["soft"])
+        icon = icon_photo("power", 36, t["strong"], stroke=2.1)
+        self.status_icon.create_image(0, 0, anchor="nw", image=circle)
+        self.status_icon.create_image(47, 47, anchor="center", image=icon)
+        self._hero_imgs.extend([circle, icon])
+
+    def _build_overview_card(self, parent):
+        card = Card(parent, autosize=True, padding=(18, 14))
+        card.grid(row=1, column=0, sticky="ew", pady=(16, 0))
+        body = card.body
+
+        head = tk.Frame(body, bg=COLORS["surface"])
+        head.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(
+            head,
+            text="连接概览",
+            font=FONT_SECTION,
+            bg=COLORS["surface"],
+            fg=COLORS["text_secondary"],
+        ).pack(side=tk.LEFT)
+        tk.Label(
+            head,
+            text=FRPC_TOML_DISPLAY,
+            font=FONT_TINY,
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+        ).pack(side=tk.RIGHT)
+
+        grid = tk.Frame(body, bg=COLORS["surface"])
+        grid.pack(fill=tk.X)
+        grid.grid_columnconfigure(0, weight=1, uniform="ov")
+        grid.grid_columnconfigure(1, weight=1, uniform="ov")
+
+        specs = [
+            ("server", "server", "服务器地址"),
+            ("web", "shield", "管理面板"),
+            ("proxies", "layers", "代理规则"),
+            ("log", "terminal", "日志级别"),
+        ]
+        for idx, (key, icon, label) in enumerate(specs):
+            tile = Card(
+                grid,
+                bg=COLORS["surface_alt"],
+                page_bg=COLORS["surface"],
+                border=None,
+                radius=10,
+                padding=(12, 10),
+                autosize=True,
+            )
+            row = idx // 2
+            col = idx % 2
+            tile.grid(
+                row=row,
+                column=col,
+                sticky="ew",
+                padx=(0 if col == 0 else 5, 5 if col == 0 else 0),
+                pady=(0 if row == 0 else 5, 5 if row == 0 else 0),
+            )
+            tbody = tile.body
+            top = tk.Frame(tbody, bg=COLORS["surface_alt"])
+            top.pack(fill=tk.X)
+            icon_label(top, icon, 14, COLORS["primary"], bg=COLORS["surface_alt"]).pack(side=tk.LEFT)
+            tk.Label(
+                top,
+                text=label,
+                font=FONT_TINY,
+                bg=COLORS["surface_alt"],
+                fg=COLORS["muted"],
+            ).pack(side=tk.LEFT, padx=(6, 0))
+            value_label = tk.Label(
+                tbody,
+                text="—",
+                font=FONT_BODY_BOLD,
+                bg=COLORS["surface_alt"],
+                fg=COLORS["text"],
+                anchor="w",
+            )
+            value_label.pack(fill=tk.X, pady=(5, 0))
+            value_label.bind(
+                "<Configure>",
+                lambda event, lbl=value_label: self._fit_ellipsis(lbl, event.width),
+            )
+            self._ov_labels[key] = value_label
+
+    def _build_version_card(self, parent):
+        card = Card(parent, autosize=True, padding=(18, 16))
+        card.pack(fill=tk.X)
+        body = card.body
+
+        head = tk.Frame(body, bg=COLORS["surface"])
+        head.pack(fill=tk.X)
+        logo = tk.Label(head, image=logo_photo(38), bg=COLORS["surface"], bd=0)
+        logo.image = logo_photo(38)
+        logo.pack(side=tk.LEFT)
+        name_box = tk.Frame(head, bg=COLORS["surface"])
+        name_box.pack(side=tk.LEFT, padx=(10, 0))
+        tk.Label(
+            name_box,
+            text="FRPC Desktop",
+            font=(FONT_FAMILY, 11, "bold"),
+            bg=COLORS["surface"],
+            fg=COLORS["text"],
+            anchor="w",
+        ).pack(anchor=tk.W)
+        tk.Label(
+            name_box,
+            text="内网穿透桌面客户端",
+            font=FONT_TINY,
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            anchor="w",
+        ).pack(anchor=tk.W, pady=(1, 0))
+
+        tk.Frame(body, bg=COLORS["border"], height=1).pack(fill=tk.X, pady=(14, 12))
+
+        info = tk.Frame(body, bg=COLORS["surface"])
+        info.pack(fill=tk.X)
+        info.grid_columnconfigure(1, weight=1)
+
+        tk.Label(
+            info, text="当前版本", font=FONT_SMALL, bg=COLORS["surface"], fg=COLORS["muted"]
+        ).grid(row=0, column=0, sticky="w")
+        Pill(
+            info,
+            text=get_version_display(),
+            fg=COLORS["primary"],
+            bg=COLORS["primary_soft"],
+            surface=COLORS["surface"],
+            font=FONT_TINY_BOLD,
+            height=22,
+            padx=9,
+        ).grid(row=0, column=1, sticky="e")
+
+        tk.Label(
+            info, text="发布日期", font=FONT_SMALL, bg=COLORS["surface"], fg=COLORS["muted"]
+        ).grid(row=1, column=0, sticky="w", pady=(8, 0))
+        released_at = get_release_time_display()
+        tk.Label(
+            info,
+            text=released_at if released_at else "开发运行",
+            font=FONT_SMALL,
+            bg=COLORS["surface"],
+            fg=COLORS["text_secondary"],
+            anchor="e",
+        ).grid(row=1, column=1, sticky="e", pady=(8, 0))
+
+    def _build_tips_card(self, parent):
+        card = Card(parent, autosize=True, padding=(18, 14))
+        card.pack(fill=tk.X, pady=(16, 0))
+        body = card.body
+
+        tk.Label(
+            body,
+            text="使用提示",
+            font=FONT_SECTION,
+            bg=COLORS["surface"],
+            fg=COLORS["text_secondary"],
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 8))
+
+        tips = [
+            ("check", "启动服务后即可管理代理规则"),
+            ("check", "代理修改会热重载，无需重启服务"),
+            ("check", "连接异常时可查看运行日志排查"),
+        ]
+        for icon, text in tips:
+            row = tk.Frame(body, bg=COLORS["surface"])
+            row.pack(fill=tk.X, pady=3)
+            icon_label(row, icon, 14, COLORS["success_bright"], bg=COLORS["surface"]).pack(
+                side=tk.LEFT, anchor="n", pady=(2, 0)
+            )
+            tk.Label(
+                row,
+                text=text,
+                font=FONT_SMALL,
+                bg=COLORS["surface"],
+                fg=COLORS["text_secondary"],
+                justify=tk.LEFT,
+                wraplength=212,
+                anchor="w",
+            ).pack(side=tk.LEFT, padx=(7, 0), fill=tk.X)
+
+    def _build_actions_card(self, parent):
+        # 弹性留白：把快捷操作卡片压到右列底部
+        tk.Frame(parent, bg=COLORS["bg"]).pack(fill=tk.BOTH, expand=True)
+        card = Card(parent, autosize=True, padding=(18, 14))
+        card.pack(fill=tk.X, pady=(16, 0))
+        body = card.body
+
+        tk.Label(
+            body,
+            text="快捷操作",
+            font=FONT_SECTION,
+            bg=COLORS["surface"],
+            fg=COLORS["text_secondary"],
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 8))
+
+        Button(
+            body,
+            text="查看运行日志",
+            icon="terminal",
+            style="secondary",
+            size="md",
+            surface=COLORS["surface"],
+            command=self.show_log_page,
+        ).pack(fill=tk.X, pady=(0, 8))
+        self.settings_quick_button = Button(
+            body,
+            text="打开配置设置",
+            icon="sliders",
+            style="secondary",
+            size="md",
+            surface=COLORS["surface"],
+            command=self.show_settings_page,
+        )
+        self.settings_quick_button.pack(fill=tk.X)
+
+    def _refresh_overview(self):
+        """刷新连接概览卡片与侧栏服务器地址"""
+        if not self._ov_labels:
+            return
+        config = load_frpc_toml() or {}
+        server_addr = config.get("server_addr")
+        server_port = config.get("server_port")
+        server_text = (
+            f"{server_addr}:{server_port}"
+            if server_addr and server_port
+            else (str(server_addr) if server_addr else "未配置")
+        )
+        web_addr = config.get("web_addr") or "127.0.0.1"
+        web_port = config.get("web_port") or "7400"
+        proxies = config.get("proxies") or []
+        log_level = str(config.get("log_level") or "info").upper()
+
+        values = {
+            "server": server_text,
+            "web": f"{web_addr}:{web_port}",
+            "proxies": f"{len(proxies)} 条规则",
+            "log": log_level,
+        }
+        for key, value in values.items():
+            label = self._ov_labels.get(key)
+            if label is not None:
+                try:
+                    label._full_text = value
+                    self._fit_ellipsis(label, label.winfo_width())
+                except tk.TclError:
+                    pass
+
+    def _ellipsize(self, label, full, max_width):
+        """按可用宽度截断文本并追加省略号"""
+        if not full or max_width <= 0:
+            return full
+        try:
+            font = getattr(label, "_measure_font", None)
+            if font is None:
+                font = tkfont.Font(font=label.cget("font"))
+                label._measure_font = font
+        except tk.TclError:
+            return full
+        if font.measure(full) <= max_width:
+            return full
+        ellipsis = "…"
+        lo, hi = 0, len(full)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if font.measure(full[:mid] + ellipsis) <= max_width:
+                lo = mid
+            else:
+                hi = mid - 1
+        return full[:lo] + ellipsis if lo > 0 else ellipsis
+
+    def _fit_ellipsis(self, label, width=None):
+        """按标签当前宽度自适应显示完整文本或省略文本"""
+        full = getattr(label, "_full_text", "")
+        if not full:
+            return
+        try:
+            if width is None or width <= 1:
+                width = label.winfo_width()
+            if width <= 1:
+                return
+            text = self._ellipsize(label, full, width - 2)
+            if text != label.cget("text"):
+                label.config(text=text)
+        except tk.TclError:
+            pass
+
+    def _on_settings_saved(self):
+        self._refresh_overview()
+        self._update_sidebar_server()
+
     def show_proxy_page(self):
         """显示代理页面"""
         # 检查服务是否已启动
         if not self.is_service_running():
             messagebox.showwarning("提示", "请先启动 FRPC 服务")
-            # 切换到服务页面
             self.show_status_page()
             return
-        
+
         self.clear_content()
         self.current_page = "proxy"
-        
-        # 更新菜单按钮状态
         self.update_menu_highlight(1)
-        
+
         # 使用代理管理器显示代理页面
         self.proxy_manager.show_proxy_page()
-    
+
     def show_log_page(self):
         """显示日志页面"""
         self.clear_content()
         self.current_page = "log"
-        
-        # 更新菜单按钮状态
         self.update_menu_highlight(2)
-        
-        # 使用日志管理器显示日志页面
         self.log_manager.show_log_page()
-    
+
     def show_settings_page(self):
-        """显示设置页面 - 打开设置窗口"""
+        """显示设置窗口"""
         # 检查服务是否正在运行
         if self.is_service_running():
             messagebox.showwarning("提示", "请先停止 FRPC 服务才能打开设置")
             return
-        
-        show_settings_window(self.root)
+
+        show_settings_window(
+            self.root,
+            on_saved=self._on_settings_saved,
+            toast_callback=self.toast,
+        )
         page_index = {"status": 0, "proxy": 1, "log": 2}
         if self.current_page in page_index:
             self.update_menu_highlight(page_index[self.current_page])
-    
+
     def update_menu_highlight(self, active_index):
         """更新菜单按钮高亮状态"""
         for i, btn in enumerate(self.menu_buttons):
             btn.set_active(i == active_index)
 
-    def _draw_status_dot(self, color):
-        if not hasattr(self, "status_dot") or self.status_dot is None:
-            return
-        self.status_dot.delete("all")
-        self.status_dot.create_oval(2, 2, 12, 12, fill=color, outline=color)
+    # ------------------------------------------------------------------
+    # 状态展示
+    # ------------------------------------------------------------------
+    def _set_status_view(self, title, hint, tone="muted"):
+        """更新服务状态视图（总览页 + 侧栏）"""
+        t = TONES.get(tone, TONES["muted"])
+        if self.status_label is not None:
+            try:
+                self.status_label.config(text=title, fg=t["fg"])
+            except tk.TclError:
+                pass
+        if self.status_hint is not None:
+            try:
+                self.status_hint.config(text=hint)
+            except tk.TclError:
+                pass
+        if self.hero_pill is not None:
+            try:
+                self.hero_pill.set(text=title, fg=t["fg"], bg=t["soft"], dot=t["dot"])
+            except tk.TclError:
+                pass
+        self._draw_hero_icon(tone)
+        self._update_sidebar_status(title, tone)
 
-    def _set_status_text(self, title, hint, color):
-        if hasattr(self, "status_label") and self.status_label:
-            self.status_label.config(text=title, fg=color)
-        if hasattr(self, "status_hint") and self.status_hint:
-            self.status_hint.config(text=hint)
-        self._draw_status_dot(color)
-    
     def is_service_running(self):
         """检查服务是否正在运行"""
         # 如果进程对象存在且正在运行
         if self.frpc_process is not None:
             if self.frpc_process.poll() is None:
                 return True
-            else:
-                # 进程已结束，清理引用
-                self.frpc_process = None
-        
+            self.frpc_process = None
+
         # 检查是否有其他 frpc 进程在运行（通过 API 检测）
         status_code = check_frpc_service_status()
         return status_code == 200
-    
-    
+
     def detect_existing_frpc_process_async(self):
         """异步检测是否已有 frpc 进程在运行（在后台线程中执行）"""
+
         def check_thread():
             status_code = check_frpc_service_status()
             running = status_code == 200
-            self.root.after(0, lambda: self._apply_monitored_service_state(running, source="startup"))
-        
-        # 在后台线程中执行检测，避免阻塞UI
+            self._call_in_ui(
+                lambda: self._apply_monitored_service_state(running, source="startup")
+            )
+
         thread = threading.Thread(target=check_thread, daemon=True)
         thread.start()
+
+    def _call_in_ui(self, callback):
+        """从后台线程投递 UI 回调；窗口已销毁时静默忽略"""
+        try:
+            self.root.after(0, callback)
+        except Exception:
+            pass
 
     def _is_operation_in_progress(self):
         """启动/停止过程中跳过进程监听刷新，避免打断加载态"""
@@ -367,7 +948,6 @@ class MainWindow:
     def _process_monitor_tick(self):
         """每 30 秒检查一次 frpc 是否仍在运行，并同步 UI"""
         self._process_monitor_after_id = None
-        # 先安排下一次，避免单次检测异常导致监听中断
         self._process_monitor_after_id = self.root.after(
             PROCESS_MONITOR_INTERVAL_MS,
             self._process_monitor_tick,
@@ -376,7 +956,6 @@ class MainWindow:
         if self._is_operation_in_progress():
             return
 
-        # 本程序拉起的进程：主线程直接 poll，退出则立刻刷新
         if self.frpc_process is not None:
             if self.frpc_process.poll() is None:
                 self._apply_monitored_service_state(True, source="owned")
@@ -385,10 +964,11 @@ class MainWindow:
             self._apply_monitored_service_state(False, source="owned_exit")
             return
 
-        # 非本程序持有时，走 API 探测（后台线程，避免卡住 UI）
         def check_api():
             running = check_frpc_service_status() == 200
-            self.root.after(0, lambda: self._apply_monitored_service_state(running, source="api"))
+            self._call_in_ui(
+                lambda: self._apply_monitored_service_state(running, source="api")
+            )
 
         threading.Thread(target=check_api, daemon=True).start()
 
@@ -400,7 +980,6 @@ class MainWindow:
         previous = self._last_known_running
         self._last_known_running = bool(running)
 
-        # 状态未变化时也同步一次菜单，防止首次启动缓存为空后漏刷新
         self.update_proxy_menu_state()
         self.update_settings_menu_state()
 
@@ -410,93 +989,95 @@ class MainWindow:
         if self.current_page == "status":
             self.update_status_ui()
         elif not running and self.current_page == "proxy":
-            # 服务意外退出时离开代理页，避免继续操作失效接口
             self.show_status_page()
 
-        # 启动时若已有外部进程，补一次外部运行提示
         if running and source == "startup" and self.frpc_process is None:
             self._update_ui_for_external_process()
-    
+
     def _update_ui_for_external_process(self):
-        """更新UI以显示外部启动的进程"""
-        # 检测到服务在运行，更新 UI 状态
-        # 注意：不设置 self.frpc_process，因为不是我们启动的进程
+        """更新 UI 以显示外部启动的进程"""
         self._last_known_running = True
-        if hasattr(self, 'status_label') and self.status_label:
-            self._set_status_text(
+        if self.status_label is not None:
+            self._set_status_view(
                 "运行中（外部启动）",
                 "检测到已有 FRPC 进程在运行，当前窗口不会接管该进程。",
-                COLORS["warning"],
+                "warning",
             )
-            if hasattr(self, 'start_button') and self.start_button:
-                self.start_button.config(state=tk.DISABLED)
-            if hasattr(self, 'stop_button') and self.stop_button:
-                # 外部启动的进程无法通过我们的 stop 按钮停止
-                self.stop_button.config(state=tk.DISABLED)
-        # 启用代理菜单
+            self._show_action_button("stop_disabled")
         self.update_proxy_menu_state()
-        # 禁用设置菜单（服务运行时）
         self.update_settings_menu_state()
-    
+
     def update_proxy_menu_state(self):
         """更新代理菜单按钮的启用/禁用状态"""
         if len(self.menu_buttons) > 1:
-            proxy_button = self.menu_buttons[1]  # 代理按钮是第二个（索引为1）
+            proxy_button = self.menu_buttons[1]
             proxy_button.set_enabled(self.is_service_running())
-    
+
     def update_settings_menu_state(self):
         """更新设置菜单按钮的启用/禁用状态"""
         if len(self.menu_buttons) > 3:
-            settings_button = self.menu_buttons[3]  # 设置按钮是第四个（索引为3）
+            settings_button = self.menu_buttons[3]
             settings_button.set_enabled(not self.is_service_running())
-    
+        quick_btn = getattr(self, "settings_quick_button", None)
+        if quick_btn is not None:
+            try:
+                quick_btn.config(state=tk.DISABLED if self.is_service_running() else tk.NORMAL)
+            except tk.TclError:
+                pass
+
     def update_status_ui(self):
         """根据实际服务状态更新状态页面的 UI"""
-        if not hasattr(self, 'status_label') or self.status_label is None:
+        if self.status_label is None:
             return
-        
+
         if self.frpc_process is not None and self.frpc_process.poll() is None:
-            self._set_status_text("运行中", "FRPC 服务已启动，可以管理代理。", COLORS["success"])
-            self.start_button.config(state=tk.DISABLED)
-            self.stop_button.config(state=tk.NORMAL)
+            self._set_status_view(
+                "服务运行中", "FRPC 服务已启动，现在可以管理代理规则。", "success"
+            )
+            self._show_action_button("stop")
         elif self.is_service_running():
-            self._set_status_text(
+            self._set_status_view(
                 "运行中（外部启动）",
                 "检测到已有 FRPC 进程在运行，当前窗口不会接管该进程。",
-                COLORS["warning"],
+                "warning",
             )
-            self.start_button.config(state=tk.DISABLED)
-            self.stop_button.config(state=tk.DISABLED)
+            self._show_action_button("stop_disabled")
         else:
-            self._set_status_text("未启动", "服务尚未运行，配置完成后即可启动。", COLORS["muted"])
-            self.start_button.config(state=tk.NORMAL)
-            self.stop_button.config(state=tk.DISABLED)
-    
+            self._set_status_view(
+                "服务未启动", "配置完成后即可启动服务，开始内网穿透。", "muted"
+            )
+            self._show_action_button("start")
+
     def show_loading(self, message="处理中..."):
-        """显示加载状态"""
-        if not hasattr(self, 'progress_frame') or self.progress_frame is None:
+        """显示加载状态（加载期间以进度条替换操作按钮）"""
+        if self.progress_frame is None:
             return
-        
         self.progress_label.config(text=message)
-        self.progress_label.pack(side=tk.LEFT, padx=(0, 10))
-        self.progress_bar.pack(side=tk.LEFT)
-        self.progress_frame.pack(pady=(16, 0), anchor=tk.W)
-        self.progress_bar.start(10)  # 开始动画
-        
-        # 禁用按钮
-        if hasattr(self, 'start_button'):
+        if self._hero_buttons is not None:
+            self._hero_buttons.pack_forget()
+        self.progress_frame.pack(pady=(16, 4))
+        self.progress_bar.start()
+        if self.start_button is not None:
             self.start_button.config(state=tk.DISABLED)
-        if hasattr(self, 'stop_button'):
+        if self.stop_button is not None:
             self.stop_button.config(state=tk.DISABLED)
-    
+
     def hide_loading(self):
         """隐藏加载状态"""
-        if not hasattr(self, 'progress_frame') or self.progress_frame is None:
+        if self.progress_frame is None:
             return
-        
         self.progress_bar.stop()
         self.progress_frame.pack_forget()
+        if self._hero_buttons is not None:
+            try:
+                if not self._hero_buttons.winfo_ismapped():
+                    self._hero_buttons.pack(anchor=tk.CENTER, pady=(18, 6))
+            except tk.TclError:
+                pass
 
+    # ------------------------------------------------------------------
+    # 服务启停逻辑
+    # ------------------------------------------------------------------
     def _begin_service_op(self, kind):
         """开始一次启动/停止操作，并启动 10 秒超时计时"""
         self._cancel_service_op_timeout()
@@ -525,7 +1106,6 @@ class MainWindow:
         if op_id != self._service_op_id:
             return False
         self._cancel_service_op_timeout()
-        # 递增 id，避免超时回调与成功/失败回调竞态重复弹窗
         self._service_op_id += 1
         self._service_op_kind = None
         return True
@@ -572,16 +1152,12 @@ class MainWindow:
         if kind == "start":
             self._terminate_frpc_process()
             self._restore_ui_after_op(False)
-            if self.current_page == "status" and hasattr(self, "status_label") and self.status_label:
-                self._set_status_text(
+            if self.current_page == "status" and self.status_label is not None:
+                self._set_status_view(
                     "启动失败",
                     "启动超时，请检查配置、客户端路径和服务器连通性。",
-                    COLORS["danger"],
+                    "danger",
                 )
-                if hasattr(self, "start_button") and self.start_button:
-                    self.start_button.config(state=tk.NORMAL)
-                if hasattr(self, "stop_button") and self.stop_button:
-                    self.stop_button.config(state=tk.DISABLED)
             messagebox.showerror("错误", "启动 FRPC 服务失败：操作超时（超过 10 秒）")
             return
 
@@ -590,72 +1166,61 @@ class MainWindow:
         self._restore_ui_after_op(False)
         if self.current_page == "proxy":
             self.show_status_page()
-        elif self.current_page == "status" and hasattr(self, "status_label") and self.status_label:
-            self._set_status_text(
+        elif self.current_page == "status" and self.status_label is not None:
+            self._set_status_view(
                 "已停止",
                 "停止超时，已尝试强制结束进程，请确认服务是否仍在运行。",
-                COLORS["warning"],
+                "warning",
             )
-            if hasattr(self, "start_button") and self.start_button:
-                self.start_button.config(state=tk.NORMAL)
-            if hasattr(self, "stop_button") and self.stop_button:
-                self.stop_button.config(state=tk.DISABLED)
         messagebox.showerror("错误", "停止 FRPC 服务失败：操作超时（超过 10 秒）")
-    
+
     def start_frpc(self):
         """启动 FRPC 服务"""
-        # 检查配置文件是否存在
         if not os.path.exists(FRPC_TOML_FILE):
             messagebox.showerror("错误", f"未找到 {FRPC_TOML_DISPLAY} 配置文件")
             return
-        
-        # 获取 frpc.exe 路径
+
         frpc_exe_path = get_frpc_exe_path()
         if not frpc_exe_path or not os.path.exists(frpc_exe_path):
             if messagebox.askyesno(
                 "未找到客户端",
                 "未找到 frpc.exe。\n是否打开设置，从 GitHub Releases 选择版本下载？",
             ):
-                show_settings_window(self.root)
+                show_settings_window(
+                    self.root,
+                    on_saved=self._on_settings_saved,
+                    toast_callback=self.toast,
+                )
             return
-        
-        # 检查进程是否已经在运行
+
         if self.frpc_process is not None:
-            # 检查进程是否还在运行
             if self.frpc_process.poll() is None:
                 messagebox.showwarning("提示", "FRPC 服务已在运行中")
                 return
-            else:
-                # 进程已结束，清理引用
-                self.frpc_process = None
-        
-        # 检查是否有其他 frpc 进程在运行（通过 API 检测）
+            self.frpc_process = None
+
         status_code = check_frpc_service_status()
         if status_code == 200:
             messagebox.showwarning("提示", "FRPC 服务已在运行中（可能是外部启动的）")
-            # 更新 UI 状态
             self.update_status_ui()
             self.update_proxy_menu_state()
             self.update_settings_menu_state()
             return
-        
-        # 确保日志目录存在，避免 frpc 因目录不存在而无法写日志
+
         ensure_log_dir()
 
-        # 显示加载状态，并启动 10 秒超时
         self.show_loading("正在启动服务...")
+        if self.current_page == "status":
+            self._set_status_view("正在启动", "正在启动 FRPC 服务，请稍候...", "primary")
         op_id = self._begin_service_op("start")
-        
-        # 在后台线程中启动服务
+
         def start_thread():
             try:
-                # 启动 FRPC 进程
-                # 使用 subprocess.Popen 启动，不显示控制台窗口
                 process = subprocess.Popen(
-                    [frpc_exe_path, '-c', FRPC_TOML_FILE],
+                    [frpc_exe_path, "-c", FRPC_TOML_FILE],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 )
                 self.frpc_process = process
 
@@ -669,29 +1234,26 @@ class MainWindow:
                         try:
                             _, stderr = process.communicate(timeout=1)
                             if stderr:
-                                error_msg = stderr.decode('utf-8', errors='ignore')[:200]
+                                error_msg = stderr.decode("utf-8", errors="ignore")[:200]
                         except Exception:
                             pass
-                        self.root.after(0, lambda msg=error_msg: self._start_failed(msg, op_id))
+                        self._call_in_ui(lambda msg=error_msg: self._start_failed(msg, op_id))
                         return
 
-                    # 进程存活且 API 可访问，视为启动成功
                     if check_frpc_service_status() == 200:
-                        self.root.after(0, lambda: self._start_success(op_id))
+                        self._call_in_ui(lambda: self._start_success(op_id))
                         return
 
                     time.sleep(0.3)
 
-                # 线程侧超时：交由 UI 超时统一处理；若 UI 计时尚未触发则主动失败
-                self.root.after(0, lambda: self._start_failed("操作超时（超过 10 秒）", op_id))
-                
+                self._call_in_ui(lambda: self._start_failed("操作超时（超过 10 秒）", op_id))
+
             except Exception as e:
-                self.root.after(0, lambda err=str(e): self._start_failed(err, op_id))
-        
-        # 启动后台线程
+                self._call_in_ui(lambda err=str(e): self._start_failed(err, op_id))
+
         thread = threading.Thread(target=start_thread, daemon=True)
         thread.start()
-    
+
     def _start_success(self, op_id=None):
         """启动成功的回调"""
         if op_id is not None and not self._finish_service_op(op_id):
@@ -699,19 +1261,15 @@ class MainWindow:
 
         self.hide_loading()
         self._last_known_running = True
-        
-        # 更新 UI
-        self._set_status_text("运行中", "FRPC 服务已启动，可以管理代理。", COLORS["success"])
-        self.start_button.config(state=tk.DISABLED)
-        self.stop_button.config(state=tk.NORMAL)
-        
-        # 启用代理菜单按钮
+        self._set_status_view(
+            "服务运行中", "FRPC 服务已启动，现在可以管理代理规则。", "success"
+        )
+        self._show_action_button("stop")
+
         self.update_proxy_menu_state()
-        # 禁用设置菜单按钮（服务运行时）
         self.update_settings_menu_state()
-        
-        messagebox.showinfo("成功", "FRPC 服务已启动")
-    
+        self.toast("FRPC 服务已启动")
+
     def _start_failed(self, error_msg, op_id=None):
         """启动失败的回调"""
         if op_id is not None and not self._finish_service_op(op_id):
@@ -720,51 +1278,45 @@ class MainWindow:
         self.hide_loading()
         self._terminate_frpc_process()
         self._last_known_running = False
-        
-        self._set_status_text("启动失败", "请检查配置、客户端路径和服务器连通性。", COLORS["danger"])
-        self.start_button.config(state=tk.NORMAL)
-        self.stop_button.config(state=tk.DISABLED)
-        
-        # 禁用代理菜单按钮
+
+        self._set_status_view(
+            "启动失败", "请检查配置、客户端路径和服务器连通性。", "danger"
+        )
+        self._show_action_button("start")
+
         self.update_proxy_menu_state()
-        # 启用设置菜单按钮（服务未运行时）
         self.update_settings_menu_state()
-        
         messagebox.showerror("错误", f"启动 FRPC 服务失败：{error_msg}")
-    
+
     def stop_frpc(self):
         """停止 FRPC 服务"""
-        # 检查是否是我们启动的进程
         if self.frpc_process is None:
-            # 检查是否有外部启动的进程
             status_code = check_frpc_service_status()
             if status_code == 200:
-                messagebox.showwarning("提示", "FRPC 服务正在运行，但该进程不是由此程序启动的，无法通过此程序停止。\n请手动停止该进程。")
+                messagebox.showwarning(
+                    "提示",
+                    "FRPC 服务正在运行，但该进程不是由此程序启动的，无法通过此程序停止。\n请手动停止该进程。",
+                )
             else:
                 messagebox.showwarning("提示", "FRPC 服务未运行")
             return
-        
-        # 检查进程是否还在运行
+
         if self.frpc_process.poll() is not None:
-            # 进程已经结束
             self.frpc_process = None
             self.update_status_ui()
             self.update_proxy_menu_state()
             self.update_settings_menu_state()
             return
-        
-        # 显示加载状态，并启动 10 秒超时
+
         self.show_loading("正在停止服务...")
+        if self.current_page == "status":
+            self._set_status_view("正在停止", "正在停止 FRPC 服务，请稍候...", "primary")
         op_id = self._begin_service_op("stop")
         process = self.frpc_process
-        
-        # 在后台线程中停止服务
+
         def stop_thread():
             try:
-                # 进程还在运行，终止它
                 process.terminate()
-
-                # 先温和等待，接近超时仍未退出则强杀（留余量给 UI 超时）
                 try:
                     process.wait(timeout=max(1.0, SERVICE_OP_TIMEOUT_SEC - 2))
                 except subprocess.TimeoutExpired:
@@ -772,29 +1324,25 @@ class MainWindow:
                     try:
                         process.wait(timeout=1.5)
                     except subprocess.TimeoutExpired:
-                        self.root.after(0, lambda: self._stop_failed("操作超时（超过 10 秒）", op_id))
+                        self._call_in_ui(lambda: self._stop_failed("操作超时（超过 10 秒）", op_id))
                         return
 
                 if op_id != self._service_op_id:
                     return
-                
-                # 清理进程引用
+
                 if self.frpc_process is process:
                     self.frpc_process = None
-                
-                # 更新 UI（在主线程中执行）
-                self.root.after(0, lambda: self._stop_success(op_id))
-                
+
+                self._call_in_ui(lambda: self._stop_success(op_id))
+
             except Exception as e:
-                # 即使出错也清理引用
                 if self.frpc_process is process:
                     self.frpc_process = None
-                self.root.after(0, lambda err=str(e): self._stop_failed(err, op_id))
-        
-        # 启动后台线程
+                self._call_in_ui(lambda err=str(e): self._stop_failed(err, op_id))
+
         thread = threading.Thread(target=stop_thread, daemon=True)
         thread.start()
-    
+
     def _stop_success(self, op_id=None):
         """停止成功的回调"""
         if op_id is not None and not self._finish_service_op(op_id):
@@ -802,23 +1350,17 @@ class MainWindow:
 
         self.hide_loading()
         self._last_known_running = False
-        
-        # 更新 UI
-        self._set_status_text("已停止", "服务已停止，可以修改设置或重新启动。", COLORS["muted"])
-        self.start_button.config(state=tk.NORMAL)
-        self.stop_button.config(state=tk.DISABLED)
-        
-        # 禁用代理菜单按钮
+        self._set_status_view("已停止", "服务已停止，可以修改设置或重新启动。", "muted")
+        self._show_action_button("start")
+
         self.update_proxy_menu_state()
-        # 启用设置菜单按钮（服务停止后）
         self.update_settings_menu_state()
-        
-        # 如果当前在代理页面，切换回服务页面
+
         if self.current_page == "proxy":
             self.show_status_page()
-        
-        messagebox.showinfo("成功", "FRPC 服务已停止")
-    
+
+        self.toast("FRPC 服务已停止", "info")
+
     def _stop_failed(self, error_msg, op_id=None):
         """停止失败的回调"""
         if op_id is not None and not self._finish_service_op(op_id):
@@ -827,32 +1369,30 @@ class MainWindow:
         self.hide_loading()
         self._terminate_frpc_process(timeout=1)
         self._last_known_running = False
-        
-        self._set_status_text("已停止", "停止过程出现异常，请确认进程是否仍在运行。", COLORS["warning"])
-        self.start_button.config(state=tk.NORMAL)
-        self.stop_button.config(state=tk.DISABLED)
-        
-        # 禁用代理菜单按钮
+
+        self._set_status_view(
+            "已停止", "停止过程出现异常，请确认进程是否仍在运行。", "warning"
+        )
+        self._show_action_button("start")
+
         self.update_proxy_menu_state()
-        # 启用设置菜单按钮（服务停止后）
         self.update_settings_menu_state()
-        
-        # 如果当前在代理页面，切换回服务页面
+
         if self.current_page == "proxy":
             self.show_status_page()
-        
+
         messagebox.showerror("错误", f"停止 FRPC 服务失败：{error_msg}")
-    
+
     def on_closing(self):
         """窗口关闭时的处理"""
         self._cancel_service_op_timeout()
         self.stop_process_monitor()
 
-        # 停止日志自动刷新
-        if hasattr(self, 'log_manager'):
+        if hasattr(self, "log_manager"):
             self.log_manager.stop_auto_refresh()
-        
-        # 如果进程还在运行，先停止它
+        if hasattr(self, "proxy_manager"):
+            self.proxy_manager.on_page_hidden()
+
         if self.frpc_process is not None and self.frpc_process.poll() is None:
             try:
                 self.frpc_process.terminate()
@@ -861,11 +1401,10 @@ class MainWindow:
                 except subprocess.TimeoutExpired:
                     self.frpc_process.kill()
                     self.frpc_process.wait()
-            except:
+            except Exception:
                 pass
             self.frpc_process = None
-        
-        # 关闭窗口
+
         self.root.destroy()
 
 
@@ -873,17 +1412,18 @@ def show_main_window():
     """显示主窗口"""
     if not check_frpc_config():
         return False
-    
+
     root = tk.Tk()
     root.withdraw()
+    reset_caches()
     apply_window_icon(root)
     apply_theme(root)
     MainWindow(root)
-    center_window(root, 980, 640)
+    center_window(root, 1060, 700)
     root.deiconify()
     root.mainloop()
     return True
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     show_main_window()

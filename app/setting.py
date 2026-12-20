@@ -10,7 +10,29 @@ except ImportError:
     import tomli as tomllib
 
 from .downloader import detect_windows_arch, download_frpc, fetch_releases
-from .theme import COLORS, apply_theme
+from .theme import (
+    COLORS,
+    FONT_BODY,
+    FONT_FAMILY,
+    FONT_SECTION,
+    FONT_SMALL,
+    FONT_SMALL_BOLD,
+    FONT_TINY,
+    FONT_TINY_BOLD,
+    apply_theme,
+)
+from .widgets import (
+    Button,
+    Card,
+    Pill,
+    ProgressBar,
+    RoundedEntry,
+    Segmented,
+    ToggleSwitch,
+    icon_label,
+    logo_photo,
+    reset_caches,
+)
 from .util import (
     FRPC_CONFIG_JSON,
     FRPC_TOML_DISPLAY,
@@ -343,30 +365,407 @@ log.level = "{log_level}"
     return True
 
 
-def _attach_frpc_download_panel(parent, path_entry):
-    """在设置页中加入官方 frpc 版本选择与下载"""
-    panel = tk.Frame(parent, bg=COLORS["card"])
-    panel.grid(row=9, column=0, columnspan=2, sticky=tk.EW, pady=(12, 4))
-    parent.grid_columnconfigure(1, weight=1)
-
-    ttk.Label(panel, text="官方客户端", style="CardTitle.TLabel").pack(anchor=tk.W)
-
-    hint = ttk.Label(
-        panel,
-        text=f"从 GitHub Releases 下载 frpc.exe（当前架构：{detect_windows_arch()}）",
-        style="CardMuted.TLabel",
+def _add_field_label(parent, text):
+    return tk.Label(
+        parent,
+        text=text,
+        font=FONT_SMALL_BOLD,
+        bg=COLORS["surface"],
+        fg=COLORS["text_secondary"],
+        anchor="w",
     )
-    hint.pack(anchor=tk.W, pady=(2, 10))
 
-    row = tk.Frame(panel, bg=COLORS["card"])
-    row.pack(fill=tk.X)
 
-    ttk.Label(row, text="版本:", style="Card.TLabel").pack(side=tk.LEFT)
-    version_combo = ttk.Combobox(row, width=18, state="readonly")
-    version_combo.pack(side=tk.LEFT, padx=(8, 8))
+def _add_section_title(parent, title, hint=None):
+    tk.Label(
+        parent,
+        text=title,
+        font=FONT_SECTION,
+        bg=COLORS["surface"],
+        fg=COLORS["text"],
+        anchor="w",
+    ).pack(fill=tk.X)
+    if hint:
+        tk.Label(
+            parent,
+            text=hint,
+            font=FONT_TINY,
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            anchor="w",
+        ).pack(fill=tk.X, pady=(3, 0))
+
+
+def show_settings_window(parent=None, on_saved=None, toast_callback=None):
+    """
+    显示设置窗口
+
+    参数:
+        parent: 父窗口，如果提供则作为 Toplevel 窗口打开，否则作为独立窗口
+        on_saved: 保存成功后的回调
+        toast_callback: 主窗口的 Toast 提示回调
+
+    返回:
+        bool: 如果用户保存了配置返回 True，如果取消或关闭窗口返回 False
+    """
+    standalone = parent is None
+    if parent:
+        root = tk.Toplevel(parent)
+        root.transient(parent)
+        root.grab_set()
+        root.withdraw()
+    else:
+        root = tk.Tk()
+        root.withdraw()
+        reset_caches()
+
+    apply_theme(root)
+    apply_window_icon(root)
+    root.title("FRPC Desktop · 初始配置" if standalone else "FRPC Desktop · 配置设置")
+    root.resizable(False, False)
+    root.configure(bg=COLORS["bg"])
+
+    WIN_W, WIN_H = 860, 690
+    surface = COLORS["surface"]
+    bg = COLORS["bg"]
+
+    config_saved = [False]
+    existing_config = load_frpc_toml()
+
+    outer = tk.Frame(root, bg=bg)
+    outer.pack(fill=tk.BOTH, expand=True)
+
+    # ---------------- 顶部标题 ----------------
+    header = tk.Frame(outer, bg=bg)
+    header.pack(fill=tk.X, padx=28, pady=(20, 0))
+
+    logo = tk.Label(header, image=logo_photo(40), bg=bg, bd=0)
+    logo.image = logo_photo(40)
+    logo.pack(side=tk.LEFT)
+
+    title_box = tk.Frame(header, bg=bg)
+    title_box.pack(side=tk.LEFT, padx=(11, 0))
+    tk.Label(
+        title_box,
+        text="首次配置" if standalone else "配置设置",
+        font=(FONT_FAMILY, 16, "bold"),
+        bg=bg,
+        fg=COLORS["text"],
+        anchor="w",
+    ).pack(anchor=tk.W)
+    tk.Label(
+        title_box,
+        text="配置 FRPC 服务器连接与客户端程序",
+        font=FONT_SMALL,
+        bg=bg,
+        fg=COLORS["muted"],
+        anchor="w",
+    ).pack(anchor=tk.W, pady=(2, 0))
+
+    Pill(
+        header,
+        text=FRPC_TOML_DISPLAY,
+        fg=COLORS["primary"],
+        bg=COLORS["primary_soft"],
+        surface=bg,
+        font=FONT_TINY_BOLD,
+        height=22,
+        padx=9,
+    ).pack(side=tk.RIGHT, pady=(6, 0))
+
+    # ---------------- 标签页 ----------------
+    tabs_row = tk.Frame(outer, bg=bg)
+    tabs_row.pack(fill=tk.X, padx=28, pady=(14, 0))
+    tab_control = Segmented(
+        tabs_row,
+        ["服务器", "客户端"],
+        index=0,
+        surface=bg,
+        height=36,
+        min_item=110,
+        command=lambda idx: switch_tab(idx),
+    )
+    tab_control.pack(side=tk.LEFT)
+
+    # ---------------- 底部操作栏 ----------------
+    footer = tk.Frame(outer, bg=bg)
+    footer.pack(side=tk.BOTTOM, fill=tk.X, padx=28, pady=(10, 16))
+    tk.Label(
+        footer,
+        text="配置将写入 configs/frpc.toml 与 configs/frpc_config.json",
+        font=FONT_TINY,
+        bg=bg,
+        fg=COLORS["muted"],
+    ).pack(side=tk.LEFT)
+
+    container = tk.Frame(outer, bg=bg)
+    container.pack(fill=tk.BOTH, expand=True, padx=28, pady=(14, 0))
+
+    server_tab = tk.Frame(container, bg=bg)
+    client_tab = tk.Frame(container, bg=bg)
+
+    # ================= 服务器页 =================
+    server_tab.grid_columnconfigure(0, weight=1, uniform="srvcol")
+    server_tab.grid_columnconfigure(1, weight=1, uniform="srvcol")
+    server_tab.grid_rowconfigure(0, weight=1)
+    left_col = tk.Frame(server_tab, bg=bg)
+    left_col.grid(row=0, column=0, sticky="new", padx=(0, 7))
+    right_col = tk.Frame(server_tab, bg=bg)
+    right_col.grid(row=0, column=1, sticky="new", padx=(7, 0))
+
+    # --- 卡片 1：服务器连接 ---
+    c1 = Card(left_col, padding=(18, 14), autosize=True)
+    c1.pack(fill=tk.X)
+    b1 = c1.body
+    _add_section_title(b1, "服务器连接")
+
+    addr_wrap = tk.Frame(b1, bg=surface)
+    addr_wrap.pack(fill=tk.X, pady=(8, 0))
+    _add_field_label(addr_wrap, "服务器地址").pack(anchor=tk.W, pady=(0, 5))
+    server_ip_entry = RoundedEntry(addr_wrap, width=340, surface=surface, placeholder="服务器 IP 或域名")
+    server_ip_entry.pack(fill=tk.X)
+    server_ip_from_json = get_config_from_json('server_addr')
+    if server_ip_from_json:
+        server_ip_entry.set(server_ip_from_json)
+    elif existing_config and 'server_addr' in existing_config:
+        server_ip_entry.set(existing_config['server_addr'])
+
+    row_srv = tk.Frame(b1, bg=surface)
+    row_srv.pack(fill=tk.X, pady=(10, 0))
+    row_srv.grid_columnconfigure(0, weight=0, minsize=148)
+    row_srv.grid_columnconfigure(1, weight=1)
+
+    port_col = tk.Frame(row_srv, bg=surface)
+    port_col.grid(row=0, column=0, sticky="ew", padx=(0, 12))
+    _add_field_label(port_col, "服务器端口").pack(anchor=tk.W, pady=(0, 5))
+    server_port_entry = RoundedEntry(port_col, width=130, surface=surface)
+    server_port_entry.pack(fill=tk.X)
+    server_port_from_json = get_config_from_json('server_port')
+    if server_port_from_json:
+        server_port_entry.set(str(server_port_from_json))
+    elif existing_config and 'server_port' in existing_config:
+        server_port_entry.set(str(existing_config['server_port']))
+    else:
+        server_port_entry.set("7000")
+
+    log_col = tk.Frame(row_srv, bg=surface)
+    log_col.grid(row=0, column=1, sticky="ew")
+    _add_field_label(log_col, "日志等级").pack(anchor=tk.W, pady=(0, 5))
+    log_level_combo = ttk.Combobox(
+        log_col,
+        width=12,
+        state="readonly",
+        font=FONT_BODY,
+        style="TCombobox",
+    )
+    log_level_combo['values'] = ('trace', 'debug', 'info', 'warn', 'error')
+    log_level_from_json = get_config_from_json('log_level')
+    if log_level_from_json:
+        log_level_combo.set(log_level_from_json)
+    elif existing_config and 'log_level' in existing_config:
+        log_level_combo.set(existing_config['log_level'])
+    else:
+        log_level_combo.set('info')
+    log_level_combo.pack(anchor=tk.W, ipady=2)
+
+    token_wrap = tk.Frame(b1, bg=surface)
+    token_wrap.pack(fill=tk.X, pady=(10, 0))
+    _add_field_label(token_wrap, "访问令牌（可选）").pack(anchor=tk.W, pady=(0, 5))
+    token_entry = RoundedEntry(token_wrap, width=340, surface=surface, password=True)
+    token_entry.pack(fill=tk.X)
+    token_from_json = get_config_from_json('token')
+    if token_from_json:
+        token_entry.set(token_from_json)
+    elif existing_config and 'token' in existing_config:
+        token_entry.set(existing_config['token'])
+
+    # --- 卡片 2：管理面板 ---
+    c2 = Card(right_col, padding=(18, 14), autosize=True)
+    c2.pack(fill=tk.X)
+    b2 = c2.body
+    _add_section_title(b2, "管理面板", hint="frpc 本地 Web 服务，用于状态查询与配置热重载（认证可选）")
+
+    web_ip_wrap = tk.Frame(b2, bg=surface)
+    web_ip_wrap.pack(fill=tk.X, pady=(8, 0))
+    _add_field_label(web_ip_wrap, "监听地址").pack(anchor=tk.W, pady=(0, 5))
+    web_ip_entry = RoundedEntry(web_ip_wrap, width=340, surface=surface)
+    web_ip_entry.pack(fill=tk.X)
+    web_ip_from_json = get_config_from_json('web_addr')
+    if web_ip_from_json:
+        web_ip_entry.set(web_ip_from_json)
+    elif existing_config and 'web_addr' in existing_config:
+        web_ip_entry.set(existing_config['web_addr'])
+    else:
+        web_ip_entry.set("127.0.0.1")
+
+    row_web = tk.Frame(b2, bg=surface)
+    row_web.pack(fill=tk.X, pady=(10, 0))
+    row_web.grid_columnconfigure(0, weight=0, minsize=118)
+    row_web.grid_columnconfigure(1, weight=1)
+
+    web_port_col = tk.Frame(row_web, bg=surface)
+    web_port_col.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+    _add_field_label(web_port_col, "监听端口").pack(anchor=tk.W, pady=(0, 5))
+    web_port_entry = RoundedEntry(web_port_col, width=100, surface=surface)
+    web_port_entry.pack(fill=tk.X)
+    web_port_from_json = get_config_from_json('web_port')
+    if web_port_from_json:
+        web_port_entry.set(str(web_port_from_json))
+    elif existing_config and 'web_port' in existing_config:
+        web_port_entry.set(str(existing_config['web_port']))
+    else:
+        web_port_entry.set("7400")
+
+    user_col = tk.Frame(row_web, bg=surface)
+    user_col.grid(row=0, column=1, sticky="ew")
+    _add_field_label(user_col, "访问用户名（可选）").pack(anchor=tk.W, pady=(0, 5))
+    web_username_entry = RoundedEntry(user_col, width=180, surface=surface)
+    web_username_entry.pack(fill=tk.X)
+
+    pass_wrap = tk.Frame(b2, bg=surface)
+    pass_wrap.pack(fill=tk.X, pady=(10, 0))
+    _add_field_label(pass_wrap, "访问密码（可选）").pack(anchor=tk.W, pady=(0, 5))
+    web_password_entry = RoundedEntry(pass_wrap, width=340, surface=surface, password=True)
+    web_password_entry.pack(fill=tk.X)
+
+    web_username_from_json, web_password_from_json = get_web_auth_from_json()
+    if web_username_from_json:
+        web_username_entry.set(web_username_from_json)
+    elif existing_config and 'web_user' in existing_config:
+        web_username_entry.set(existing_config['web_user'])
+    if web_password_from_json:
+        web_password_entry.set(web_password_from_json)
+    elif existing_config and 'web_password' in existing_config:
+        web_password_entry.set(existing_config['web_password'])
+
+    # --- 卡片 3：高级选项 ---
+    c3 = Card(left_col, padding=(18, 14), autosize=True)
+    c3.pack(fill=tk.X, pady=(12, 0))
+    b3 = c3.body
+    _add_section_title(b3, "高级选项")
+
+    range_col = tk.Frame(b3, bg=surface)
+    range_col.pack(fill=tk.X, pady=(8, 0))
+    _add_field_label(range_col, "远程端口范围（1-65535）").pack(anchor=tk.W, pady=(0, 5))
+    range_inputs = tk.Frame(range_col, bg=surface)
+    range_inputs.pack(anchor=tk.W)
+    saved_min_port = get_config_from_json('port_range_min', 1)
+    saved_max_port = get_config_from_json('port_range_max', 65535)
+    min_port_entry = RoundedEntry(range_inputs, value=str(saved_min_port), width=100, surface=surface)
+    min_port_entry.pack(side=tk.LEFT)
+    tk.Label(range_inputs, text="~", font=FONT_BODY, bg=surface, fg=COLORS["muted"]).pack(side=tk.LEFT, padx=8)
+    max_port_entry = RoundedEntry(range_inputs, value=str(saved_max_port), width=100, surface=surface)
+    max_port_entry.pack(side=tk.LEFT)
+
+    subdomain_row = tk.Frame(b3, bg=surface)
+    subdomain_row.pack(fill=tk.X, pady=(12, 0))
+    subdomain_text = tk.Frame(subdomain_row, bg=surface)
+    subdomain_text.pack(side=tk.LEFT, fill=tk.X, expand=True)
+    tk.Label(
+        subdomain_text,
+        text="启用子域名",
+        font=FONT_SMALL_BOLD,
+        bg=surface,
+        fg=COLORS["text"],
+        anchor="w",
+    ).pack(anchor=tk.W)
+    tk.Label(
+        subdomain_text,
+        text="开启后 HTTP / HTTPS / TCPMux 代理可使用子域名访问",
+        font=FONT_TINY,
+        bg=surface,
+        fg=COLORS["muted"],
+        anchor="w",
+    ).pack(anchor=tk.W, pady=(2, 0))
+    enable_subdomain_var = tk.BooleanVar(value=bool(get_config_from_json('enable_subdomain', False)))
+    enable_subdomain_toggle = ToggleSwitch(
+        subdomain_row,
+        value=enable_subdomain_var.get(),
+        surface=surface,
+        command=lambda value: enable_subdomain_var.set(bool(value)),
+    )
+    enable_subdomain_toggle.pack(side=tk.RIGHT)
+
+    # ================= 客户端页 =================
+    cc1 = Card(client_tab, padding=(18, 14), autosize=True)
+    cc1.pack(fill=tk.X)
+    cb1 = cc1.body
+    _add_section_title(cb1, "客户端程序", hint="指定要运行的 frpc.exe，或直接从 GitHub Releases 下载官方版本")
+
+    path_wrap = tk.Frame(cb1, bg=surface)
+    path_wrap.pack(fill=tk.X, pady=(8, 0))
+    _add_field_label(path_wrap, "FRPC 可执行文件路径").pack(anchor=tk.W, pady=(0, 5))
+
+    path_row = tk.Frame(path_wrap, bg=surface)
+    path_row.pack(fill=tk.X)
+    frpc_path_entry = RoundedEntry(path_row, width=460, surface=surface, placeholder="选择或下载 frpc.exe")
+    frpc_path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+    saved_path = get_config_from_json('frpc_exe_path', '')
+    if saved_path:
+        frpc_path_entry.set(saved_path)
+
+    def browse_frpc_exe():
+        """浏览选择 frpc.exe 文件"""
+        file_path = filedialog.askopenfilename(
+            title="选择 frpc.exe 文件",
+            filetypes=[("可执行文件", "*.exe"), ("所有文件", "*.*")],
+        )
+        if file_path:
+            frpc_path_entry.set(file_path)
+
+    Button(
+        path_row,
+        text="浏览",
+        icon="folder",
+        style="secondary",
+        size="md",
+        surface=surface,
+        command=browse_frpc_exe,
+    ).pack(side=tk.LEFT, padx=(8, 0))
+
+    tk.Frame(cb1, bg=COLORS["border"], height=1).pack(fill=tk.X, pady=(14, 12))
+
+    # --- 官方客户端下载 ---
+    dl_head = tk.Frame(cb1, bg=surface)
+    dl_head.pack(fill=tk.X)
+    dl_title_box = tk.Frame(dl_head, bg=surface)
+    dl_title_box.pack(side=tk.LEFT)
+    tk.Label(
+        dl_title_box,
+        text="官方客户端下载",
+        font=FONT_SECTION,
+        bg=surface,
+        fg=COLORS["text"],
+        anchor="w",
+    ).pack(anchor=tk.W)
+    tk.Label(
+        dl_title_box,
+        text="从 GitHub Releases 获取官方 frpc.exe",
+        font=FONT_TINY,
+        bg=surface,
+        fg=COLORS["muted"],
+        anchor="w",
+    ).pack(anchor=tk.W, pady=(3, 0))
+    Pill(
+        dl_head,
+        text=detect_windows_arch(),
+        fg=COLORS["primary"],
+        bg=COLORS["primary_soft"],
+        surface=surface,
+        font=FONT_TINY_BOLD,
+        height=22,
+        padx=9,
+    ).pack(side=tk.RIGHT, pady=(2, 0))
+
+    dl_row = tk.Frame(cb1, bg=surface)
+    dl_row.pack(fill=tk.X, pady=(10, 0))
+    _add_field_label(dl_row, "版本").pack(side=tk.LEFT, padx=(0, 8))
+    version_combo = ttk.Combobox(dl_row, width=16, state="readonly", font=FONT_BODY)
+    version_combo.pack(side=tk.LEFT, ipady=2)
 
     status_var = tk.StringVar(value="正在获取版本列表...")
-    progress = ttk.Progressbar(panel, mode="determinate", maximum=100)
+    progress = ProgressBar(cb1, surface=surface, height=8)
 
     def set_status(text):
         status_var.set(text)
@@ -374,14 +773,21 @@ def _attach_frpc_download_panel(parent, path_entry):
     def ui_call(fn):
         def runner():
             try:
-                if parent.winfo_exists():
+                if parent is not None:
+                    if parent.winfo_exists():
+                        fn()
+                elif root.winfo_exists():
                     fn()
             except tk.TclError:
                 pass
         try:
-            parent.after(0, runner)
-        except tk.TclError:
+            cb1.after(0, runner)
+        except Exception:
+            # 窗口已关闭或事件循环已退出时忽略后台线程回调
             pass
+
+    refresh_btn = None
+    download_btn = None
 
     def fill_versions(releases, warning):
         tags = []
@@ -394,14 +800,15 @@ def _attach_frpc_download_panel(parent, path_entry):
         if tags:
             version_combo["values"] = tags
             version_combo.set(tags[0])
-            set_status(warning or f"已加载 {len(tags)} 个版本")
+            set_status(warning or f"已加载 {len(tags)} 个可用版本")
             return
         version_combo["values"] = ()
         set_status(warning or "未获取到版本")
 
     def refresh_versions():
         set_status("正在获取版本列表...")
-        refresh_btn.config(state=tk.DISABLED)
+        if refresh_btn is not None:
+            refresh_btn.config(state=tk.DISABLED)
 
         def worker():
             releases, error = fetch_releases()
@@ -413,13 +820,15 @@ def _attach_frpc_download_panel(parent, path_entry):
     def start_download():
         tag = version_combo.get().strip()
         if not tag:
-            messagebox.showwarning("提示", "请先选择要下载的版本")
+            messagebox.showwarning("提示", "请先选择要下载的版本", parent=root)
             return
 
-        download_btn.config(state=tk.DISABLED)
-        refresh_btn.config(state=tk.DISABLED)
-        progress.pack(fill=tk.X, pady=(8, 0))
-        progress["value"] = 0
+        if download_btn is not None:
+            download_btn.config(state=tk.DISABLED)
+        if refresh_btn is not None:
+            refresh_btn.config(state=tk.DISABLED)
+        progress.pack(fill=tk.X, pady=(10, 0), before=status_label)
+        progress.set(0)
         set_status(f"正在下载 {tag} ...")
 
         last_progress = [0]
@@ -430,7 +839,7 @@ def _attach_frpc_download_panel(parent, path_entry):
                 if percent < 100 and percent - last_progress[0] < 3:
                     return
                 last_progress[0] = percent
-                ui_call(lambda p=percent: progress.config(value=p))
+                ui_call(lambda p=percent: progress.set(p))
                 ui_call(lambda p=percent: set_status(f"正在下载 {tag} ... {p}%"))
             else:
                 mb = downloaded / (1024 * 1024)
@@ -440,232 +849,93 @@ def _attach_frpc_download_panel(parent, path_entry):
             exe_path, error = download_frpc(tag, dest_dir="frp", progress_callback=on_progress)
 
             def done():
-                download_btn.config(state=tk.NORMAL)
-                refresh_btn.config(state=tk.NORMAL)
+                if download_btn is not None:
+                    download_btn.config(state=tk.NORMAL)
+                if refresh_btn is not None:
+                    refresh_btn.config(state=tk.NORMAL)
                 if error:
                     set_status(error)
-                    messagebox.showerror("下载失败", error)
+                    messagebox.showerror("下载失败", error, parent=root)
                     return
-                path_entry.delete(0, tk.END)
-                path_entry.insert(0, exe_path)
+                frpc_path_entry.set(exe_path)
                 save_frpc_exe_path(exe_path)
-                progress["value"] = 100
+                progress.set(100)
                 set_status(f"已安装 {tag}：{exe_path}")
-                messagebox.showinfo("成功", f"已下载 {tag}\n路径：{exe_path}\n请点击下方保存以写入完整配置。")
+                messagebox.showinfo(
+                    "成功",
+                    f"已下载 {tag}\n路径：{exe_path}\n请点击下方「保存配置」写入完整配置。",
+                    parent=root,
+                )
 
             ui_call(done)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    refresh_btn = ttk.Button(row, text="刷新", command=refresh_versions)
-    refresh_btn.pack(side=tk.LEFT, padx=(0, 8))
-    download_btn = ttk.Button(row, text="下载并安装", style="Accent.TButton", command=start_download)
-    download_btn.pack(side=tk.LEFT)
+    Button(
+        dl_row,
+        text="下载并安装",
+        icon="download",
+        style="soft",
+        size="md",
+        surface=surface,
+        command=start_download,
+    ).pack(side=tk.RIGHT)
+    refresh_btn = Button(
+        dl_row,
+        text="刷新版本",
+        icon="refresh",
+        style="secondary",
+        size="md",
+        surface=surface,
+        command=refresh_versions,
+    )
+    refresh_btn.pack(side=tk.RIGHT, padx=(0, 8))
 
-    ttk.Label(panel, textvariable=status_var, style="CardMuted.TLabel").pack(anchor=tk.W, pady=(8, 0))
-    parent.after(200, refresh_versions)
-    return panel
+    status_label = tk.Label(
+        cb1,
+        textvariable=status_var,
+        font=FONT_TINY,
+        bg=surface,
+        fg=COLORS["muted"],
+        anchor="w",
+    )
+    status_label.pack(fill=tk.X, pady=(8, 0))
 
+    # 提示卡片
+    cc2 = Card(client_tab, padding=(18, 14), autosize=True)
+    cc2.pack(fill=tk.X, pady=(12, 0))
+    cb2 = cc2.body
+    _add_section_title(cb2, "说明")
+    notes = (
+        "下载完成后路径会自动填入并保存，仍需点击「保存配置」写入完整配置。",
+        "也可以手动指定本机已有的 frpc.exe 路径，支持任意官方版本。",
+    )
+    for note in notes:
+        row = tk.Frame(cb2, bg=surface)
+        row.pack(fill=tk.X, pady=(7, 0))
+        icon_label(row, "check", 14, COLORS["success_bright"], bg=surface).pack(side=tk.LEFT, anchor="n", pady=(2, 0))
+        tk.Label(
+            row,
+            text=note,
+            font=FONT_SMALL,
+            bg=surface,
+            fg=COLORS["text_secondary"],
+            justify=tk.LEFT,
+            anchor="w",
+            wraplength=610,
+        ).pack(side=tk.LEFT, padx=(7, 0), fill=tk.X)
 
-def show_settings_window(parent=None):
-    """
-    显示设置窗口
-    
-    参数:
-        parent: 父窗口，如果提供则作为 Toplevel 窗口打开，否则作为独立窗口
-    
-    返回:
-        bool: 如果用户保存了配置返回 True，如果取消或关闭窗口返回 False
-    """
-    if parent:
-        root = tk.Toplevel(parent)
-        root.transient(parent)
-        root.grab_set()
-        root.withdraw()
-    else:
-        root = tk.Tk()
-        root.withdraw()
+    def switch_tab(index):
+        server_tab.pack_forget()
+        client_tab.pack_forget()
+        if index == 0:
+            server_tab.pack(fill=tk.BOTH, expand=True)
+        else:
+            client_tab.pack(fill=tk.BOTH, expand=True)
 
-    apply_theme(root)
-    apply_window_icon(root)
-    root.title("FRPC 配置设置")
-    root.geometry("560x760")
-    root.resizable(False, False)
-    root.configure(bg=COLORS["bg"])
-    
-    # 用于跟踪用户是否保存了配置
-    config_saved = [False]  # 使用列表以便在嵌套函数中修改
-    
-    outer = ttk.Frame(root, padding="16")
-    outer.pack(fill=tk.BOTH, expand=True)
+    switch_tab(0)
 
-    notebook = ttk.Notebook(outer)
-    notebook.pack(fill=tk.BOTH, expand=True)
-
-    server_tab = tk.Frame(notebook, bg=COLORS["card"])
-    client_tab = tk.Frame(notebook, bg=COLORS["card"])
-    notebook.add(server_tab, text="  服务器  ")
-    notebook.add(client_tab, text="  客户端  ")
-
-    frame = ttk.Frame(server_tab, padding="18")
-    frame.pack(fill=tk.BOTH, expand=True)
-    client_frame = ttk.Frame(client_tab, padding="18")
-    client_frame.pack(fill=tk.BOTH, expand=True)
-    
-    # 加载现有配置
-    existing_config = load_frpc_toml()
-    
-    # 服务器地址（支持 IP 或域名）
-    ttk.Label(frame, text="服务器地址:").grid(row=0, column=0, sticky=tk.W, pady=5)
-    server_ip_entry = ttk.Entry(frame, width=30)
-    # 优先从 frpc_config.json 读取，如果没有则从 frpc.toml 读取
-    server_ip_from_json = get_config_from_json('server_addr')
-    if server_ip_from_json:
-        server_ip_entry.insert(0, server_ip_from_json)
-    elif existing_config and 'server_addr' in existing_config:
-        server_ip_entry.insert(0, existing_config['server_addr'])
-    server_ip_entry.grid(row=0, column=1, pady=5, padx=10)
-    
-    # 服务器端口
-    ttk.Label(frame, text="服务器端口:").grid(row=1, column=0, sticky=tk.W, pady=5)
-    server_port_entry = ttk.Entry(frame, width=30)
-    # 优先从 frpc_config.json 读取，如果没有则从 frpc.toml 读取
-    server_port_from_json = get_config_from_json('server_port')
-    if server_port_from_json:
-        server_port_entry.insert(0, str(server_port_from_json))
-    elif existing_config and 'server_port' in existing_config:
-        server_port_entry.insert(0, existing_config['server_port'])
-    else:
-        server_port_entry.insert(0, "7000")
-    server_port_entry.grid(row=1, column=1, pady=5, padx=10)
-    
-    # 访问 token（可选）
-    ttk.Label(frame, text="访问 token (可选):").grid(row=2, column=0, sticky=tk.W, pady=5)
-    token_entry = ttk.Entry(frame, width=30)
-    # 优先从 frpc_config.json 读取，如果没有则从 frpc.toml 读取
-    token_from_json = get_config_from_json('token')
-    if token_from_json:
-        token_entry.insert(0, token_from_json)
-    elif existing_config and 'token' in existing_config:
-        token_entry.insert(0, existing_config['token'])
-    token_entry.grid(row=2, column=1, pady=5, padx=10)
-    
-    # Web 服务 IP
-    ttk.Label(frame, text="Web 服务 IP:").grid(row=3, column=0, sticky=tk.W, pady=5)
-    web_ip_entry = ttk.Entry(frame, width=30)
-    # 优先从 frpc_config.json 读取，如果没有则从 frpc.toml 读取
-    web_ip_from_json = get_config_from_json('web_addr')
-    if web_ip_from_json:
-        web_ip_entry.insert(0, web_ip_from_json)
-    elif existing_config and 'web_addr' in existing_config:
-        web_ip_entry.insert(0, existing_config['web_addr'])
-    else:
-        web_ip_entry.insert(0, "127.0.0.1")
-    web_ip_entry.grid(row=3, column=1, pady=5, padx=10)
-    
-    # Web 服务端口
-    ttk.Label(frame, text="Web 服务端口:").grid(row=4, column=0, sticky=tk.W, pady=5)
-    web_port_entry = ttk.Entry(frame, width=30)
-    # 优先从 frpc_config.json 读取，如果没有则从 frpc.toml 读取
-    web_port_from_json = get_config_from_json('web_port')
-    if web_port_from_json:
-        web_port_entry.insert(0, str(web_port_from_json))
-    elif existing_config and 'web_port' in existing_config:
-        web_port_entry.insert(0, existing_config['web_port'])
-    else:
-        web_port_entry.insert(0, "7400")
-    web_port_entry.grid(row=4, column=1, pady=5, padx=10)
-    
-    # Web 服务用户名（可选）
-    ttk.Label(frame, text="Web 服务用户名 (可选):").grid(row=5, column=0, sticky=tk.W, pady=5)
-    web_username_entry = ttk.Entry(frame, width=30)
-    # 优先从 frpc_config.json 读取，如果没有则从 frpc.toml 读取
-    web_username_from_json, _ = get_web_auth_from_json()
-    if web_username_from_json:
-        web_username_entry.insert(0, web_username_from_json)
-    elif existing_config and 'web_user' in existing_config:
-        web_username_entry.insert(0, existing_config['web_user'])
-    web_username_entry.grid(row=5, column=1, pady=5, padx=10)
-    
-    # Web 服务密码（可选）
-    ttk.Label(frame, text="Web 服务密码 (可选):").grid(row=6, column=0, sticky=tk.W, pady=5)
-    web_password_entry = ttk.Entry(frame, width=30, show="*")
-    # 优先从 frpc_config.json 读取，如果没有则从 frpc.toml 读取
-    _, web_password_from_json = get_web_auth_from_json()
-    if web_password_from_json:
-        web_password_entry.insert(0, web_password_from_json)
-    elif existing_config and 'web_password' in existing_config:
-        web_password_entry.insert(0, existing_config['web_password'])
-    web_password_entry.grid(row=6, column=1, pady=5, padx=10)
-    
-    # 日志等级
-    ttk.Label(frame, text="日志等级:").grid(row=7, column=0, sticky=tk.W, pady=5)
-    log_level_combo = ttk.Combobox(frame, width=27, state="readonly")
-    log_level_combo['values'] = ('trace', 'debug', 'info', 'warn', 'error')
-    # 优先从 frpc_config.json 读取，如果没有则从 frpc.toml 读取
-    log_level_from_json = get_config_from_json('log_level')
-    if log_level_from_json:
-        log_level_combo.set(log_level_from_json)
-    elif existing_config and 'log_level' in existing_config:
-        log_level_combo.set(existing_config['log_level'])
-    else:
-        log_level_combo.set('info')
-    log_level_combo.grid(row=7, column=1, pady=5, padx=10, sticky=tk.W)
-    
-    # 服务器端口范围
-    ttk.Label(frame, text="服务器端口范围:").grid(row=8, column=0, sticky=tk.W, pady=5)
-    port_range_frame = ttk.Frame(frame)
-    port_range_frame.grid(row=8, column=1, pady=5, padx=10, sticky=tk.W)
-    
-    # 加载已保存的端口范围（从 frpc_config.json 读取）
-    saved_min_port = get_config_from_json('port_range_min', 1)
-    saved_max_port = get_config_from_json('port_range_max', 65535)
-    
-    min_port_entry = ttk.Entry(port_range_frame, width=10)
-    min_port_entry.insert(0, str(saved_min_port))
-    min_port_entry.pack(side=tk.LEFT)
-    
-    ttk.Label(port_range_frame, text=" ~ ").pack(side=tk.LEFT)
-    
-    max_port_entry = ttk.Entry(port_range_frame, width=10)
-    max_port_entry.insert(0, str(saved_max_port))
-    max_port_entry.pack(side=tk.LEFT)
-    
-    ttk.Label(port_range_frame, text=" (1-65535)").pack(side=tk.LEFT, padx=(5, 0))
-    
-    ttk.Label(client_frame, text="FRPC.exe 路径:").grid(row=0, column=0, sticky=tk.W, pady=5)
-    frpc_path_frame = ttk.Frame(client_frame)
-    frpc_path_frame.grid(row=0, column=1, pady=5, padx=10, sticky=tk.EW)
-    client_frame.grid_columnconfigure(1, weight=1)
-
-    frpc_path_entry = ttk.Entry(frpc_path_frame, width=32)
-    frpc_path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-    saved_path = get_config_from_json('frpc_exe_path', '')
-    if saved_path:
-        frpc_path_entry.insert(0, saved_path)
-
-    def browse_frpc_exe():
-        """浏览选择 frpc.exe 文件"""
-        file_path = filedialog.askopenfilename(
-            title="选择 frpc.exe 文件",
-            filetypes=[("可执行文件", "*.exe"), ("所有文件", "*.*")]
-        )
-        if file_path:
-            frpc_path_entry.delete(0, tk.END)
-            frpc_path_entry.insert(0, file_path)
-
-    browse_button = ttk.Button(frpc_path_frame, text="浏览", command=browse_frpc_exe)
-    browse_button.pack(side=tk.LEFT, padx=(5, 0))
-
-    _attach_frpc_download_panel(client_frame, frpc_path_entry)
-
-    ttk.Label(frame, text="是否开启子域名:").grid(row=9, column=0, sticky=tk.W, pady=5)
-    enable_subdomain_var = tk.BooleanVar()
-    enable_subdomain_var.set(bool(get_config_from_json('enable_subdomain', False)))
-    enable_subdomain_check = ttk.Checkbutton(frame, variable=enable_subdomain_var)
-    enable_subdomain_check.grid(row=9, column=1, pady=5, padx=10, sticky=tk.W)
-    
+    # ================= 保存逻辑 =================
     def save_config():
         """保存配置"""
         server_ip = server_ip_entry.get().strip()
@@ -677,82 +947,62 @@ def show_settings_window(parent=None):
         web_password = web_password_entry.get().strip()
         min_port_str = min_port_entry.get().strip()
         max_port_str = max_port_entry.get().strip()
-        
-        # 验证必填项
+
         if not server_ip:
-            messagebox.showerror("错误", "请输入服务器地址")
+            messagebox.showerror("错误", "请输入服务器地址", parent=root)
+            tab_control.set(0)
+            switch_tab(0)
             return
-        
-        # 校验服务器地址（支持 IP 地址或域名）
         if not validate_server_address(server_ip):
-            messagebox.showerror("错误", "服务器地址格式不正确，请输入有效的 IP 地址或域名")
+            messagebox.showerror("错误", "服务器地址格式不正确，请输入有效的 IP 地址或域名", parent=root)
+            tab_control.set(0)
+            switch_tab(0)
             return
-        
         if not server_port:
-            messagebox.showerror("错误", "请输入服务器端口")
+            messagebox.showerror("错误", "请输入服务器端口", parent=root)
             return
-        
-        # 验证服务器端口
         is_valid, server_port_int = validate_port(server_port, 1, 65535)
         if not is_valid:
-            messagebox.showerror("错误", "服务器端口必须在 1-65535 之间")
+            messagebox.showerror("错误", "服务器端口必须在 1-65535 之间", parent=root)
             return
-        
-        # 验证端口范围
         if not min_port_str or not max_port_str:
-            messagebox.showerror("错误", "请输入端口范围（最小端口和最大端口）")
+            messagebox.showerror("错误", "请输入端口范围（最小端口和最大端口）", parent=root)
             return
-        
         is_valid_min, min_port_int = validate_port(min_port_str, 1, 65535)
         if not is_valid_min:
-            messagebox.showerror("错误", "最小端口必须在 1-65535 之间")
+            messagebox.showerror("错误", "最小端口必须在 1-65535 之间", parent=root)
             return
-        
         is_valid_max, max_port_int = validate_port(max_port_str, 1, 65535)
         if not is_valid_max:
-            messagebox.showerror("错误", "最大端口必须在 1-65535 之间")
+            messagebox.showerror("错误", "最大端口必须在 1-65535 之间", parent=root)
             return
-        
         if min_port_int > max_port_int:
-            messagebox.showerror("错误", "最小端口不能大于最大端口")
+            messagebox.showerror("错误", "最小端口不能大于最大端口", parent=root)
             return
-        
-        # 如果没有输入 web IP，使用默认值
+
         if not web_ip:
             web_ip = "127.0.0.1"
-        
-        # 校验 Web 服务 IP
         if not validate_ip_address(web_ip):
-            messagebox.showerror("错误", "Web 服务 IP 格式不正确，请输入有效的 IPv4 地址")
+            messagebox.showerror("错误", "Web 服务 IP 格式不正确，请输入有效的 IPv4 地址", parent=root)
             return
-        
-        # 如果没有输入 web 端口，使用默认值
         if not web_port:
             web_port = "7400"
-        
-        # 验证 Web 服务端口
         is_valid, web_port_int = validate_port(web_port, 1, 65535)
         if not is_valid:
-            messagebox.showerror("错误", "Web 服务端口必须在 1-65535 之间")
+            messagebox.showerror("错误", "Web 服务端口必须在 1-65535 之间", parent=root)
             return
-        
-        # 验证 Web 服务用户名和密码（如果填了其中一个，另一个必填）
         if web_username and not web_password:
-            messagebox.showerror("错误", "如果填写了 Web 服务用户名，则必须填写密码")
+            messagebox.showerror("错误", "如果填写了管理面板用户名，则必须填写密码", parent=root)
             return
         if web_password and not web_username:
-            messagebox.showerror("错误", "如果填写了 Web 服务密码，则必须填写用户名")
+            messagebox.showerror("错误", "如果填写了管理面板密码，则必须填写用户名", parent=root)
             return
-        
-        # 获取 frpc.exe 路径
+
         frpc_exe_path = frpc_path_entry.get().strip()
-        
-        # 获取日志等级
         log_level = log_level_combo.get().strip()
         if not log_level:
             log_level = "info"
-        
-        # 生成配置文件
+
         try:
             generate_frpc_toml(
                 server_ip,
@@ -762,10 +1012,8 @@ def show_settings_window(parent=None):
                 web_port_int,
                 log_level,
                 web_username if web_username else None,
-                web_password if web_password else None
+                web_password if web_password else None,
             )
-            
-            # 保存所有配置到 frpc_config.json
             save_all_config_to_json(
                 server_addr=server_ip,
                 server_port=server_port_int,
@@ -778,61 +1026,94 @@ def show_settings_window(parent=None):
                 frpc_exe_path=frpc_exe_path if frpc_exe_path else '',
                 port_range_min=min_port_int,
                 port_range_max=max_port_int,
-                enable_subdomain=enable_subdomain_var.get()
+                enable_subdomain=enable_subdomain_var.get(),
             )
-            
-            if existing_config:
-                messagebox.showinfo("成功", f"配置文件已更新：{FRPC_TOML_DISPLAY}")
-            else:
-                messagebox.showinfo("成功", f"配置文件已生成：{FRPC_TOML_DISPLAY}")
-            config_saved[0] = True  # 标记配置已保存
+            config_saved[0] = True
+            if standalone:
+                messagebox.showinfo(
+                    "成功",
+                    f"配置文件已{'更新' if existing_config else '生成'}：{FRPC_TOML_DISPLAY}",
+                    parent=root,
+                )
+            try:
+                root.grab_release()
+            except Exception:
+                pass
             root.destroy()
             if parent:
-                parent.attributes('-disabled', False)
-                parent.deiconify()  # 如果窗口被最小化，先恢复窗口
-                parent.lift()  # 将父窗口提升到最前面
-                parent.focus_set()  # 让父窗口获得焦点
+                try:
+                    parent.attributes('-disabled', False)
+                    parent.deiconify()
+                    parent.lift()
+                    parent.focus_set()
+                except tk.TclError:
+                    pass
+                if on_saved:
+                    try:
+                        on_saved()
+                    except Exception:
+                        pass
+                if toast_callback:
+                    try:
+                        toast_callback("配置已保存")
+                    except Exception:
+                        pass
         except Exception as e:
-            messagebox.showerror("错误", f"生成配置文件失败：{str(e)}")
-    
+            messagebox.showerror("错误", f"生成配置文件失败：{str(e)}", parent=root)
+
     def on_close():
         """窗口关闭时的处理"""
+        try:
+            root.grab_release()
+        except Exception:
+            pass
         if parent:
-            # 如果有父窗口，先恢复父窗口状态
             root.destroy()
-            parent.attributes('-disabled', False)
-            parent.deiconify()  # 如果窗口被最小化，先恢复窗口
-            parent.lift()  # 将父窗口提升到最前面
-            parent.focus_set()  # 让父窗口获得焦点
+            try:
+                parent.attributes('-disabled', False)
+                parent.deiconify()
+                parent.lift()
+                parent.focus_set()
+            except tk.TclError:
+                pass
         else:
-            # 如果没有父窗口，先退出主循环，然后销毁窗口
             root.quit()
             root.destroy()
-    
-    button_frame = ttk.Frame(outer)
-    button_frame.pack(pady=(12, 0))
-    
-    # 保存按钮
-    save_button = ttk.Button(button_frame, text="保存", command=save_config)
-    save_button.pack(side=tk.LEFT, padx=10)
-    
-    # 取消按钮
-    cancel_button = ttk.Button(button_frame, text="取消", command=on_close)
-    cancel_button.pack(side=tk.LEFT, padx=10)
-    
-    # 绑定关闭事件
+
+    Button(
+        footer,
+        text="保存配置" if standalone else "保存",
+        icon="check",
+        style="primary",
+        size="md",
+        width=116 if standalone else 98,
+        surface=bg,
+        command=save_config,
+    ).pack(side=tk.RIGHT)
+    Button(
+        footer,
+        text="取消",
+        style="secondary",
+        size="md",
+        width=86,
+        surface=bg,
+        command=on_close,
+    ).pack(side=tk.RIGHT, padx=(0, 8))
+
     root.protocol("WM_DELETE_WINDOW", on_close)
-    
+    root.bind("<Escape>", lambda _e: on_close())
+
+    # 延迟加载版本列表
+    cb1.after(200, refresh_versions)
+
     if parent:
-        # 如果是子窗口，禁用父窗口
         parent.attributes('-disabled', True)
-        center_window(root, 560, 760)
+        center_window(root, WIN_W, WIN_H)
         root.deiconify()
         root.wait_window()
         return config_saved[0]
     else:
-        # 如果是独立窗口，运行主循环
-        center_window(root, 560, 760)
+        center_window(root, WIN_W, WIN_H)
         root.deiconify()
         root.mainloop()
         return config_saved[0]
@@ -841,21 +1122,17 @@ def show_settings_window(parent=None):
 def init_frpc_config():
     """
     初始化 FRPC 配置，如果不存在则提示设置
-    
+
     返回:
         bool: 如果配置文件存在或已成功创建返回 True，如果用户取消了配置返回 False
     """
-    # 兼容旧版：根目录配置迁移到 configs/，日志路径迁移到 logs/
     migrate_legacy_config_files()
     if not check_frpc_config():
-        # 显示设置窗口，如果用户保存了配置返回 True，否则返回 False
         saved = show_settings_window()
-        # 如果用户保存了配置，再次检查配置文件是否存在
         if saved and check_frpc_config():
             ensure_config_dir()
             ensure_log_dir()
             return True
-        # 如果用户取消了，返回 False
         return False
     migrate_log_path_in_frpc_toml()
     ensure_config_dir()
@@ -864,7 +1141,6 @@ def init_frpc_config():
 
 
 if __name__ == '__main__':
-    # 测试代码
     if not check_frpc_config():
         print(f"未找到 {FRPC_TOML_DISPLAY} 文件，显示设置窗口...")
         show_settings_window()

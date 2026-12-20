@@ -1,126 +1,91 @@
-"""界面主题与通用控件样式"""
+"""界面主题：配色、字体与全局 ttk 样式"""
 import tkinter as tk
 from tkinter import ttk
 
+# ---------- 设计变量 ----------
+FONT_FAMILY = "Microsoft YaHei UI"
+FONT_MONO = "Consolas"
+
 COLORS = {
-    "sidebar": "#12141a",
-    "sidebar_hover": "#1e2330",
-    "sidebar_active": "#2563eb",
-    "sidebar_text": "#e8eaed",
-    "sidebar_muted": "#8b93a7",
-    "bg": "#eef1f6",
-    "card": "#ffffff",
-    "border": "#d8dee9",
-    "text": "#1f2937",
-    "muted": "#6b7280",
-    "accent": "#2563eb",
-    "accent_hover": "#1d4ed8",
+    # 页面与表面
+    "bg": "#F3F5FA",
+    "bg_alt": "#EAEEF6",
+    "surface": "#FFFFFF",
+    "surface_alt": "#F7F9FC",
+    "surface_hover": "#F1F5FF",
+    "border": "#E4E9F2",
+    "border_strong": "#D5DCE8",
+
+    # 文字
+    "text": "#0F172A",
+    "text_secondary": "#475569",
+    "muted": "#8A94A6",
+
+    # 主色（靛蓝 -> 紫罗兰）
+    "primary": "#4F46E5",
+    "primary_hover": "#4338CA",
+    "primary_soft": "#EEF2FF",
+    "primary_soft_hover": "#E0E7FF",
+    "accent": "#7C3AED",
+    "accent_soft": "#F5F3FF",
+
+    # 语义色
     "success": "#059669",
-    "success_bg": "#ecfdf5",
-    "danger": "#dc2626",
-    "danger_bg": "#fef2f2",
-    "warning": "#d97706",
-    "warning_bg": "#fffbeb",
-    "input_bg": "#ffffff",
+    "success_bright": "#10B981",
+    "success_soft": "#ECFDF5",
+    "warning": "#D97706",
+    "warning_soft": "#FFF7ED",
+    "danger": "#DC2626",
+    "danger_bright": "#EF4444",
+    "danger_soft": "#FEF2F2",
+
+    # 侧栏
+    "sidebar": "#0D1526",
+    "sidebar_soft": "#131E33",
+    "sidebar_border": "#1D2A44",
+    "sidebar_hover": "#17233B",
+    "sidebar_active": "#1E2B47",
+    "sidebar_text": "#B6C2D6",
+    "sidebar_text_active": "#FFFFFF",
+    "sidebar_muted": "#66758F",
+
+    # 日志控制台
+    "console_bg": "#0B1220",
+    "console_border": "#1C2940",
+    "console_text": "#CBD5E1",
+    "console_muted": "#64748B",
 }
 
-FONT_UI = ("Microsoft YaHei UI", 10)
-FONT_TITLE = ("Microsoft YaHei UI", 16, "bold")
-FONT_SUBTITLE = ("Microsoft YaHei UI", 12, "bold")
-FONT_SMALL = ("Microsoft YaHei UI", 9)
-FONT_NAV = ("Microsoft YaHei UI", 11)
+# 语义色调（fg 文字、soft 浅底、strong 图标/圆点）
+TONES = {
+    "muted": {"fg": "#475569", "soft": "#EDF1F7", "strong": "#64748B", "dot": "#94A3B8"},
+    "success": {"fg": "#047857", "soft": "#ECFDF5", "strong": "#10B981", "dot": "#10B981"},
+    "warning": {"fg": "#B45309", "soft": "#FFF7ED", "strong": "#F59E0B", "dot": "#F59E0B"},
+    "danger": {"fg": "#B91C1C", "soft": "#FEF2F2", "strong": "#EF4444", "dot": "#EF4444"},
+    "primary": {"fg": "#4338CA", "soft": "#EEF2FF", "strong": "#4F46E5", "dot": "#4F46E5"},
+}
 
-# 自定义复选框图片需保持引用，避免被垃圾回收
-_CHECKBOX_IMAGES = []
-
-
-def _build_checkbox_images(root):
-    """绘制简单的方框/对勾图片，避免 clam 主题在中文字体下显示成 x。"""
-    size = 16
-
-    def square(fill, border):
-        img = tk.PhotoImage(width=size, height=size, master=root)
-        for y in range(size):
-            colors = []
-            for x in range(size):
-                if x == 0 or y == 0 or x == size - 1 or y == size - 1:
-                    colors.append(border)
-                else:
-                    colors.append(fill)
-            img.put("{" + " ".join(colors) + "}", to=(0, y))
-        return img
-
-    unchecked = square(COLORS["card"], COLORS["border"])
-    checked = square(COLORS["accent"], COLORS["accent"])
-    white = "#ffffff"
-    check_points = []
-    for i in range(4):
-        check_points.append((3 + i, 8 + i))
-        check_points.append((3 + i, 7 + i))
-    for i in range(7):
-        check_points.append((6 + i, 11 - i))
-        check_points.append((6 + i, 10 - i))
-    for x, y in check_points:
-        if 1 <= x < size - 1 and 1 <= y < size - 1:
-            checked.put(white, (x, y))
-    return unchecked, checked
-
-
-def _apply_checkbutton_style(style, root):
-    """用图片指示器替换 clam 默认的字符勾选标记。"""
-    if "CustomCheck.indicator" not in style.element_names():
-        unchecked, checked = _build_checkbox_images(root)
-        _CHECKBOX_IMAGES[:] = [unchecked, checked]
-        style.element_create(
-            "CustomCheck.indicator",
-            "image",
-            unchecked,
-            ("selected", checked),
-            ("disabled", unchecked),
-            width=18,
-            sticky="w",
-        )
-    style.layout(
-        "TCheckbutton",
-        [
-            (
-                "Checkbutton.padding",
-                {
-                    "sticky": "nswe",
-                    "children": [
-                        ("CustomCheck.indicator", {"side": "left", "sticky": ""}),
-                        (
-                            "Checkbutton.focus",
-                            {
-                                "side": "left",
-                                "sticky": "w",
-                                "children": [
-                                    ("Checkbutton.label", {"sticky": "nswe"}),
-                                ],
-                            },
-                        ),
-                    ],
-                },
-            )
-        ],
-    )
-    style.configure(
-        "TCheckbutton",
-        background=COLORS["bg"],
-        foreground=COLORS["text"],
-        font=FONT_UI,
-        padding=2,
-        focusthickness=0,
-    )
-    style.map(
-        "TCheckbutton",
-        background=[("active", COLORS["bg"]), ("selected", COLORS["bg"])],
-        foreground=[("disabled", COLORS["muted"])],
-    )
+# ---------- 字体 ----------
+FONT_DISPLAY = (FONT_FAMILY, 22, "bold")
+FONT_TITLE = (FONT_FAMILY, 17, "bold")
+FONT_SUBTITLE = (FONT_FAMILY, 12, "bold")
+FONT_SECTION = (FONT_FAMILY, 10, "bold")
+FONT_BODY = (FONT_FAMILY, 10)
+FONT_BODY_BOLD = (FONT_FAMILY, 10, "bold")
+FONT_SMALL = (FONT_FAMILY, 9)
+FONT_SMALL_BOLD = (FONT_FAMILY, 9, "bold")
+FONT_TINY = (FONT_FAMILY, 8)
+FONT_TINY_BOLD = (FONT_FAMILY, 8, "bold")
+FONT_NAV = (FONT_FAMILY, 10)
+FONT_NAV_BOLD = (FONT_FAMILY, 10, "bold")
+FONT_BUTTON = (FONT_FAMILY, 10, "bold")
+FONT_BUTTON_SM = (FONT_FAMILY, 9, "bold")
+FONT_MONO_SM = (FONT_MONO, 9)
+FONT_MONO_MD = (FONT_MONO, 10)
 
 
 def apply_theme(root):
-    """为窗口应用全局 ttk 主题"""
+    """为窗口应用全局 ttk 主题（Combobox / Scrollbar 等）"""
     style = ttk.Style(root)
     try:
         style.theme_use("clam")
@@ -128,250 +93,113 @@ def apply_theme(root):
         pass
 
     root.configure(bg=COLORS["bg"])
-    style.configure(".", font=FONT_UI, background=COLORS["bg"], foreground=COLORS["text"])
+    style.configure(".", font=FONT_BODY, background=COLORS["bg"], foreground=COLORS["text"])
 
-    style.configure("TFrame", background=COLORS["bg"])
-    style.configure("Card.TFrame", background=COLORS["card"])
-    style.configure("Sidebar.TFrame", background=COLORS["sidebar"])
-
-    style.configure(
-        "TLabel",
-        background=COLORS["bg"],
-        foreground=COLORS["text"],
-        font=FONT_UI,
-    )
-    style.configure("Card.TLabel", background=COLORS["card"], foreground=COLORS["text"], font=FONT_UI)
-    style.configure("Title.TLabel", background=COLORS["bg"], foreground=COLORS["text"], font=FONT_TITLE)
-    style.configure("CardTitle.TLabel", background=COLORS["card"], foreground=COLORS["text"], font=FONT_SUBTITLE)
-    style.configure("Muted.TLabel", background=COLORS["bg"], foreground=COLORS["muted"], font=FONT_SMALL)
-    style.configure("CardMuted.TLabel", background=COLORS["card"], foreground=COLORS["muted"], font=FONT_SMALL)
-    style.configure("Success.TLabel", background=COLORS["card"], foreground=COLORS["success"], font=FONT_SUBTITLE)
-    style.configure("Danger.TLabel", background=COLORS["card"], foreground=COLORS["danger"], font=FONT_SUBTITLE)
-    style.configure("Warning.TLabel", background=COLORS["card"], foreground=COLORS["warning"], font=FONT_SUBTITLE)
-
-    style.configure(
-        "TLabelframe",
-        background=COLORS["card"],
-        foreground=COLORS["text"],
-        bordercolor=COLORS["border"],
-        relief="solid",
-        borderwidth=1,
-    )
-    style.configure(
-        "TLabelframe.Label",
-        background=COLORS["card"],
-        foreground=COLORS["muted"],
-        font=FONT_SMALL,
-    )
-
-    style.configure(
-        "TButton",
-        font=FONT_UI,
-        padding=(14, 8),
-        background="#e5e7eb",
-        foreground=COLORS["text"],
-        borderwidth=0,
-        focusthickness=0,
-    )
-    style.map(
-        "TButton",
-        background=[("active", "#d1d5db"), ("disabled", "#f3f4f6")],
-        foreground=[("disabled", "#9ca3af")],
-    )
-
-    style.configure(
-        "Accent.TButton",
-        background=COLORS["accent"],
-        foreground="#ffffff",
-        padding=(16, 8),
-        font=("Microsoft YaHei UI", 10, "bold"),
-    )
-    style.map(
-        "Accent.TButton",
-        background=[("active", COLORS["accent_hover"]), ("disabled", "#93c5fd")],
-        foreground=[("disabled", "#ffffff")],
-    )
-
-    style.configure(
-        "Danger.TButton",
-        background=COLORS["danger"],
-        foreground="#ffffff",
-        padding=(16, 8),
-        font=("Microsoft YaHei UI", 10, "bold"),
-    )
-    style.map(
-        "Danger.TButton",
-        background=[("active", "#b91c1c"), ("disabled", "#fca5a5")],
-        foreground=[("disabled", "#ffffff")],
-    )
-
-    style.configure(
-        "TEntry",
-        fieldbackground=COLORS["input_bg"],
-        background=COLORS["input_bg"],
-        foreground=COLORS["text"],
-        padding=6,
-        bordercolor=COLORS["border"],
-        lightcolor=COLORS["border"],
-        darkcolor=COLORS["border"],
-    )
-    style.map("TEntry", bordercolor=[("focus", COLORS["accent"])])
-
+    # 下拉框（clam 主题 + 扁平化）
     style.configure(
         "TCombobox",
-        fieldbackground=COLORS["input_bg"],
-        background=COLORS["input_bg"],
+        fieldbackground=COLORS["surface"],
+        background=COLORS["surface"],
         foreground=COLORS["text"],
-        padding=5,
-        arrowsize=14,
-    )
-
-    _apply_checkbutton_style(style, root)
-
-    style.configure(
-        "TNotebook",
-        background=COLORS["bg"],
-        borderwidth=0,
-    )
-    style.configure(
-        "TNotebook.Tab",
-        padding=(16, 8),
-        font=FONT_UI,
-        background="#dde3ee",
-        foreground=COLORS["text"],
-    )
-    style.map(
-        "TNotebook.Tab",
-        background=[("selected", COLORS["card"])],
-        foreground=[("selected", COLORS["accent"])],
-    )
-
-    style.configure(
-        "Treeview",
-        background=COLORS["card"],
-        fieldbackground=COLORS["card"],
-        foreground=COLORS["text"],
-        rowheight=32,
-        font=FONT_UI,
-        bordercolor=COLORS["border"],
-        # 与表头水平内边距保持一致，避免列内容相对表头偏移
-        padding=(6, 4),
-    )
-    style.configure(
-        "Treeview.Heading",
-        background="#f3f4f6",
-        foreground=COLORS["muted"],
-        font=("Microsoft YaHei UI", 9, "bold"),
-        padding=(6, 6),
+        arrowcolor=COLORS["text_secondary"],
+        bordercolor=COLORS["border_strong"],
+        lightcolor=COLORS["border_strong"],
+        darkcolor=COLORS["border_strong"],
+        padding=(10, 7),
+        arrowsize=13,
         relief="flat",
     )
-    style.map("Treeview", background=[("selected", "#dbeafe")], foreground=[("selected", COLORS["text"])])
-
-    style.configure(
-        "Horizontal.TProgressbar",
-        troughcolor="#e5e7eb",
-        background=COLORS["accent"],
-        bordercolor="#e5e7eb",
-        lightcolor=COLORS["accent"],
-        darkcolor=COLORS["accent"],
-        thickness=8,
+    style.map(
+        "TCombobox",
+        fieldbackground=[("readonly", COLORS["surface"]), ("disabled", COLORS["surface_alt"])],
+        foreground=[("readonly", COLORS["text"]), ("disabled", COLORS["muted"])],
+        background=[("active", COLORS["surface"]), ("readonly", COLORS["surface"])],
+        arrowcolor=[("active", COLORS["primary"]), ("focus", COLORS["primary"])],
+        bordercolor=[("focus", COLORS["primary"]), ("active", COLORS["border_strong"])],
+        lightcolor=[("focus", COLORS["primary"])],
+        darkcolor=[("focus", COLORS["primary"])],
+        selectbackground=[("readonly", COLORS["surface"])],
+        selectforeground=[("readonly", COLORS["text"])],
     )
+    root.option_add("*TCombobox*Listbox.background", COLORS["surface"])
+    root.option_add("*TCombobox*Listbox.foreground", COLORS["text"])
+    root.option_add("*TCombobox*Listbox.selectBackground", COLORS["primary"])
+    root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
+    root.option_add("*TCombobox*Listbox.font", FONT_BODY)
+    root.option_add("*TCombobox*Listbox.relief", "flat")
+    root.option_add("*TCombobox*Listbox.borderWidth", 0)
 
-
-class NavButton(tk.Frame):
-    """侧栏导航按钮"""
-
-    def __init__(self, parent, text, command, **kwargs):
-        super().__init__(parent, bg=COLORS["sidebar"], **kwargs)
-        self.command = command
-        self.active = False
-        self.enabled = True
-
-        self.indicator = tk.Frame(self, width=3, bg=COLORS["sidebar"])
-        self.indicator.pack(side=tk.LEFT, fill=tk.Y)
-
-        self.label = tk.Label(
-            self,
-            text=text,
-            font=FONT_NAV,
-            bg=COLORS["sidebar"],
-            fg=COLORS["sidebar_text"],
-            anchor="w",
-            padx=18,
-            pady=12,
-            cursor="hand2",
+    # 细滚动条（隐藏箭头）
+    for orient in ("Vertical", "Horizontal"):
+        style_name = f"Slim.{orient}.TScrollbar"
+        element = f"{orient}.Scrollbar.trough"
+        thumb = f"{orient}.Scrollbar.thumb"
+        try:
+            style.layout(
+                style_name,
+                [
+                    (
+                        element,
+                        {
+                            "sticky": "ns" if orient == "Vertical" else "ew",
+                            "children": [(thumb, {"expand": "1", "sticky": "nswe"})],
+                        },
+                    )
+                ],
+            )
+        except tk.TclError:
+            pass
+        style.configure(
+            style_name,
+            troughcolor=COLORS["surface"],
+            background="#CBD5E1",
+            bordercolor=COLORS["surface"],
+            lightcolor="#CBD5E1",
+            darkcolor="#CBD5E1",
+            relief="flat",
+            borderwidth=0,
+            width=8,
+            arrowsize=0,
         )
-        self.label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        style.map(
+            style_name,
+            background=[("active", "#94A3B8"), ("pressed", "#64748B")],
+            troughcolor=[("active", COLORS["surface"])],
+        )
 
-        for widget in (self, self.label, self.indicator):
-            widget.bind("<Enter>", self._on_enter)
-            widget.bind("<Leave>", self._on_leave)
-            widget.bind("<Button-1>", self._on_click)
-
-    def _on_enter(self, _event=None):
-        if not self.enabled or self.active:
-            return
-        self.configure(bg=COLORS["sidebar_hover"])
-        self.label.configure(bg=COLORS["sidebar_hover"])
-        self.indicator.configure(bg=COLORS["sidebar_hover"])
-
-    def _on_leave(self, _event=None):
-        if not self.enabled:
-            return
-        if self.active:
-            self._paint_active()
-        else:
-            self._paint_idle()
-
-    def _on_click(self, _event=None):
-        if self.enabled:
-            self.command()
-
-    def set_active(self, active):
-        self.active = active
-        if not self.enabled:
-            self._paint_disabled()
-        elif active:
-            self._paint_active()
-        else:
-            self._paint_idle()
-
-    def set_enabled(self, enabled):
-        self.enabled = enabled
-        self.label.configure(cursor="hand2" if enabled else "arrow")
-        if not enabled:
-            self._paint_disabled()
-        elif self.active:
-            self._paint_active()
-        else:
-            self._paint_idle()
-
-    def _paint_idle(self):
-        self.configure(bg=COLORS["sidebar"])
-        self.label.configure(bg=COLORS["sidebar"], fg=COLORS["sidebar_text"])
-        self.indicator.configure(bg=COLORS["sidebar"])
-
-    def _paint_active(self):
-        self.configure(bg=COLORS["sidebar_hover"])
-        self.label.configure(bg=COLORS["sidebar_hover"], fg="#ffffff")
-        self.indicator.configure(bg=COLORS["sidebar_active"])
-
-    def _paint_disabled(self):
-        self.configure(bg=COLORS["sidebar"])
-        self.label.configure(bg=COLORS["sidebar"], fg="#4b5563")
-        self.indicator.configure(bg=COLORS["sidebar"])
-
-
-def create_card(parent, padding=20):
-    """创建白色卡片容器"""
-    outer = tk.Frame(parent, bg=COLORS["bg"])
-    card = tk.Frame(
-        outer,
-        bg=COLORS["card"],
-        highlightbackground=COLORS["border"],
-        highlightthickness=1,
-        padx=padding,
-        pady=padding,
+    # 深色日志滚动条
+    style.configure(
+        "Dark.Vertical.TScrollbar",
+        troughcolor=COLORS["console_bg"],
+        background="#26344D",
+        bordercolor=COLORS["console_bg"],
+        lightcolor="#26344D",
+        darkcolor="#26344D",
+        relief="flat",
+        borderwidth=0,
+        width=8,
+        arrowsize=0,
     )
-    card.pack(fill=tk.BOTH, expand=True)
-    return outer, card
+    style.map(
+        "Dark.Vertical.TScrollbar",
+        background=[("active", "#3B4D6B"), ("pressed", "#4B5F80")],
+        troughcolor=[("active", COLORS["console_bg"])],
+    )
+
+    # 兜底样式（兼容可能存在的原生控件）
+    style.configure(
+        "TCheckbutton",
+        background=COLORS["bg"],
+        foreground=COLORS["text"],
+        font=FONT_BODY,
+        focuscolor=COLORS["bg"],
+    )
+    style.configure(
+        "TEntry",
+        fieldbackground=COLORS["surface"],
+        foreground=COLORS["text"],
+        bordercolor=COLORS["border_strong"],
+        lightcolor=COLORS["border_strong"],
+        darkcolor=COLORS["border_strong"],
+        padding=6,
+    )

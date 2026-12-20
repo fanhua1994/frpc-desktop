@@ -1,92 +1,127 @@
+import subprocess
+import sys
 import tkinter as tk
-from tkinter import ttk, messagebox
-from .setting import load_frpc_toml, get_port_range, get_web_auth_from_json, get_config_from_json
+from tkinter import messagebox
+
+from .setting import (
+    load_frpc_toml,
+    get_port_range,
+    get_web_auth_from_json,
+    get_config_from_json,
+)
 from .config_api import get_proxy_status, write_config_file, read_frpc_toml_content
-from .theme import COLORS
+from .theme import (
+    COLORS,
+    TONES,
+    FONT_BODY,
+    FONT_BODY_BOLD,
+    FONT_FAMILY,
+    FONT_SECTION,
+    FONT_SMALL,
+    FONT_SMALL_BOLD,
+    FONT_TINY,
+    FONT_TINY_BOLD,
+)
+from .widgets import (
+    Button,
+    Card,
+    ChipGroup,
+    IconButton,
+    Pill,
+    RoundedEntry,
+    ScrollFrame,
+    ToggleSwitch,
+    icon_badge,
+    icon_label,
+    show_toast,
+)
 from .util import (
     FRPC_TOML_FILE,
     LOG_FILE_TOML,
+    apply_window_icon,
     ensure_config_dir,
     ensure_log_dir,
     validate_ip_address,
     validate_port,
-    center_window,
 )
+
+# frpc 重载后短暂中间态，需延迟刷新
+_PENDING_PROXY_STATUSES = frozenset({"wait start", "wait_start", "new"})
+
+PROXY_TYPES = ("tcp", "udp", "http", "https", "tcpmux", "stcp", "sudp", "xtcp")
+
+TYPE_STYLE = {
+    "tcp": ("#EEF2FF", "#4338CA"),
+    "udp": ("#ECFEFF", "#0E7490"),
+    "http": ("#ECFDF5", "#047857"),
+    "https": ("#F0FDF4", "#15803D"),
+    "tcpmux": ("#FFF7ED", "#C2410C"),
+    "stcp": ("#F5F3FF", "#6D28D9"),
+    "sudp": ("#FDF2F8", "#BE185D"),
+    "xtcp": ("#FEFCE8", "#A16207"),
+}
+
+TYPE_DESC = {
+    "tcp": "通过服务器远程端口，映射本地 TCP 服务",
+    "udp": "通过服务器远程端口，映射本地 UDP 服务",
+    "http": "通过域名访问本地 HTTP 服务（子域名或自定义域名）",
+    "https": "通过域名访问本地 HTTPS 服务（子域名或自定义域名）",
+    "tcpmux": "基于 HTTP 多路复用的 TCP 端口复用",
+    "stcp": "安全 TCP 点对点穿透，需要访问端配合",
+    "sudp": "安全 UDP 点对点穿透，需要访问端配合",
+    "xtcp": "点对点直连穿透，适合大流量场景",
+}
 
 
 def generate_frpc_toml_with_proxies(server_addr, server_port, token=None, web_addr="127.0.0.1", web_port=7400, log_level="info", web_user=None, web_password=None, proxies=None):
     """
     生成包含代理配置的完整 frpc.toml 文件
-    
-    参数:
-        server_addr: 服务器地址
-        server_port: 服务器端口
-        token: 认证 token（可选）
-        web_addr: Web 服务地址
-        web_port: Web 服务端口
-        log_level: 日志级别
-        web_user: Web 服务用户名（可选）
-        web_password: Web 服务密码（可选）
-        proxies: 代理配置列表
     """
-    # 生成基础配置
     config_content = f'''serverAddr = "{server_addr}"
 serverPort = {server_port}
 
 # 认证配置
 auth.method = "token"
 '''
-    
+
     if token:
         config_content += f'auth.token = "{token}"\n'
     else:
         config_content += '# auth.token = ""\n'
-    
+
     config_content += f'''
 # 监控
 webServer.addr = "{web_addr}"
 webServer.port = {web_port}
 '''
-    
-    # 添加 Web 服务用户名和密码（如果提供）
+
     if web_user and web_password:
         config_content += f'webServer.user = "{web_user}"\n'
         config_content += f'webServer.password = "{web_password}"\n'
-    
+
     config_content += f'''
 # 日志配置
 log.to = "{LOG_FILE_TOML}"
 log.level = "{log_level}"
 '''
-    
-    # 添加代理配置
+
     if proxies:
         for proxy in proxies:
             config_content += '\n[[proxies]]\n'
             config_content += f'name = "{proxy.get("name", "")}"\n'
             config_content += f'type = "{proxy.get("type", "")}"\n'
-            
-            # enabled：关闭后不穿透，但配置仍保留在文件中
+
             enabled = proxy.get('enabled', True)
             config_content += f'enabled = {str(bool(enabled)).lower()}\n'
-            
-            # localIP
+
             if 'localIP' in proxy:
                 config_content += f'localIP = "{proxy["localIP"]}"\n'
-            
-            # localPort
             if 'localPort' in proxy:
                 config_content += f'localPort = {proxy["localPort"]}\n'
-            
-            # remotePort
             if 'remotePort' in proxy:
                 config_content += f'remotePort = {proxy["remotePort"]}\n'
-            
-            # subdomain
             if 'subdomain' in proxy:
                 config_content += f'subdomain = "{proxy["subdomain"]}"\n'
-            
-            # customDomains
             if 'customDomains' in proxy and proxy['customDomains']:
                 domains = proxy['customDomains']
                 if isinstance(domains, list):
@@ -94,152 +129,86 @@ log.level = "{log_level}"
                     config_content += f'customDomains = [{domains_str}]\n'
                 else:
                     config_content += f'customDomains = ["{domains}"]\n'
-            
-            # annotations (map[string]string)
             if 'annotations' in proxy and proxy['annotations']:
                 for key, value in proxy['annotations'].items():
                     config_content += f'annotations.{key} = "{value}"\n'
-    
+
     ensure_config_dir()
     ensure_log_dir()
     with open(FRPC_TOML_FILE, 'w', encoding='utf-8') as f:
         f.write(config_content)
-    
+
     return True
 
 
-# frpc 重载后短暂中间态，需延迟刷新
-_PENDING_PROXY_STATUSES = frozenset({'wait start', 'wait_start', 'new'})
+def _walk_widgets(widget):
+    yield widget
+    for child in widget.winfo_children():
+        yield from _walk_widgets(child)
 
 
 class ProxyManager:
-    """代理管理类"""
-    
-    def __init__(self, parent_window, content_frame, refresh_callback=None):
-        """
-        初始化代理管理器
-        
-        参数:
-            parent_window: 父窗口
-            content_frame: 内容框架
-            refresh_callback: 刷新回调函数
-        """
+    """代理管理界面"""
+
+    # 表格列定义：(weight, minsize)
+    COLUMNS = (
+        (3, 96),    # 名称
+        (0, 72),    # 类型
+        (0, 90),    # 状态
+        (3, 108),   # 本地地址
+        (3, 112),   # 远程地址
+        (0, 54),    # 开关
+        (0, 68),    # 操作
+    )
+
+    def __init__(self, parent_window, content_frame, refresh_callback=None, toast_callback=None):
         self.parent_window = parent_window
         self.content_frame = content_frame
         self.refresh_callback = refresh_callback
-        self.proxy_tree = None
+        self.toast_callback = toast_callback
         self._status_refresh_after_id = None
-    
-    def show_proxy_page(self):
-        """显示代理页面"""
-        # 清空内容区域
-        for widget in self.content_frame.winfo_children():
-            widget.destroy()
-        
-        # 代理页面内容
-        proxy_frame = tk.Frame(self.content_frame, bg=COLORS["bg"])
-        proxy_frame.pack(fill=tk.BOTH, expand=True, padx=28, pady=24)
 
-        header_frame = tk.Frame(proxy_frame, bg=COLORS["bg"])
-        header_frame.pack(fill=tk.X, pady=(0, 16))
+        self.list_frame = None
+        self.rows_container = None
+        self.selected_name = None
+        self._rows = {}
+        self._row_data = {}
+        self._render_sig = None
+        self._stats_labels = {}
 
-        title_box = tk.Frame(header_frame, bg=COLORS["bg"])
-        title_box.pack(side=tk.LEFT)
-        ttk.Label(title_box, text="代理配置", style="Title.TLabel").pack(anchor=tk.W)
-        ttk.Label(title_box, text="管理当前隧道与端口映射", style="Muted.TLabel").pack(anchor=tk.W, pady=(4, 0))
+    # ------------------------------------------------------------------
+    # 工具
+    # ------------------------------------------------------------------
+    def _notify(self, message, kind="success"):
+        if self.toast_callback:
+            self.toast_callback(message, kind)
+        else:
+            messagebox.showinfo("成功", message)
 
-        refresh_button = ttk.Button(
-            header_frame,
-            text="刷新",
-            command=self.refresh_proxy_list,
-        )
-        refresh_button.pack(side=tk.RIGHT, padx=(8, 0))
+    def _page_alive(self):
+        if self.rows_container is None:
+            return False
+        try:
+            return bool(self.rows_container.winfo_exists())
+        except tk.TclError:
+            return False
 
-        delete_button = ttk.Button(
-            header_frame,
-            text="删除",
-            command=self.delete_proxy,
-        )
-        delete_button.pack(side=tk.RIGHT, padx=(8, 0))
+    def on_page_hidden(self):
+        """离开代理页时清理状态"""
+        self._cancel_status_settle_refresh()
+        self.list_frame = None
+        self.rows_container = None
+        self.selected_name = None
+        self._rows = {}
+        self._row_data = {}
+        self._render_sig = None
+        self._stats_labels = {}
 
-        toggle_button = ttk.Button(
-            header_frame,
-            text="启用/禁用",
-            command=self.toggle_proxy_enabled,
-        )
-        toggle_button.pack(side=tk.RIGHT, padx=(8, 0))
+    def _configure_columns(self, frame):
+        for idx, (weight, minsize) in enumerate(self.COLUMNS):
+            frame.grid_columnconfigure(idx, weight=weight, minsize=minsize)
 
-        edit_button = ttk.Button(
-            header_frame,
-            text="编辑",
-            command=self.edit_proxy,
-        )
-        edit_button.pack(side=tk.RIGHT, padx=(8, 0))
-
-        add_button = ttk.Button(
-            header_frame,
-            text="新增",
-            command=self.add_proxy,
-            style="Accent.TButton",
-        )
-        add_button.pack(side=tk.RIGHT, padx=(8, 0))
-
-        list_wrap = tk.Frame(
-            proxy_frame,
-            bg=COLORS["card"],
-            highlightbackground=COLORS["border"],
-            highlightthickness=1,
-        )
-        list_wrap.pack(fill=tk.BOTH, expand=True)
-        list_frame = tk.Frame(list_wrap, bg=COLORS["card"], padx=8, pady=8)
-        list_frame.pack(fill=tk.BOTH, expand=True)
-        
-        # 创建 Treeview 显示代理列表
-        columns = ('name', 'type', 'enabled', 'status', 'local_addr', 'remote_addr')
-        self.proxy_tree = ttk.Treeview(list_frame, columns=columns, show='headings', height=10)
-
-        # 隐藏树形列，避免占位导致表头与数据错位
-        self.proxy_tree.column('#0', width=0, minwidth=0, stretch=False)
-
-        column_specs = (
-            ('name', '名称', 110, True),
-            ('type', '类型', 70, False),
-            ('enabled', '开关', 60, False),
-            ('status', '状态', 100, False),
-            ('local_addr', '本地地址', 150, True),
-            ('remote_addr', '远程地址', 160, True),
-        )
-        for col_id, title, width, stretch in column_specs:
-            # 表头与单元格统一左对齐，保证视觉列对齐
-            self.proxy_tree.heading(col_id, text=title, anchor=tk.W)
-            self.proxy_tree.column(
-                col_id,
-                width=width,
-                minwidth=width,
-                anchor=tk.W,
-                stretch=stretch,
-            )
-        
-        # 滚动条放在同一行布局，不挤压表头列宽计算
-        scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.proxy_tree.yview)
-        self.proxy_tree.configure(yscrollcommand=scrollbar.set)
-
-        list_frame.grid_columnconfigure(0, weight=1)
-        list_frame.grid_rowconfigure(0, weight=1)
-        self.proxy_tree.grid(row=0, column=0, sticky='nsew')
-        scrollbar.grid(row=0, column=1, sticky='ns')
-        
-        # 绑定双击事件编辑代理
-        self.proxy_tree.bind('<Double-1>', self.edit_proxy)
-        
-        # 绑定右键菜单
-        self.proxy_tree.bind('<Button-3>', self.show_context_menu)
-        
-        # 初始加载代理列表
-        self.refresh_proxy_list()
-    
     def _format_local_addr(self, proxy):
-        """根据配置拼本地地址"""
         local_ip = proxy.get('localIP', '')
         local_port = proxy.get('localPort', '')
         if local_ip and local_port != '':
@@ -247,7 +216,6 @@ class ProxyManager:
         return local_ip or ''
 
     def _format_remote_addr(self, proxy):
-        """根据配置拼远程地址展示"""
         if proxy.get('remotePort') not in (None, ''):
             return str(proxy['remotePort'])
         if proxy.get('subdomain'):
@@ -259,19 +227,168 @@ class ProxyManager:
             return str(custom_domains)
         return ''
 
-    def refresh_proxy_list(self):
+    def _status_display(self, status_text):
+        """将 frpc 原始状态映射为中文文案与色调"""
+        raw = "" if status_text is None else str(status_text).strip()
+        low = raw.lower()
+        if low == "running":
+            return "运行中", "success"
+        if low in _PENDING_PROXY_STATUSES:
+            return "启动中", "warning"
+        if any(key in low for key in ("error", "failed", "closed")):
+            return "异常", "danger"
+        if not raw:
+            return "未知", "muted"
+        return raw, "primary"
+
+    # ------------------------------------------------------------------
+    # 页面构建
+    # ------------------------------------------------------------------
+    def show_proxy_page(self):
+        """显示代理页面"""
+        for widget in self.content_frame.winfo_children():
+            widget.destroy()
+
+        self._render_sig = None
+        self.selected_name = None
+        self._rows = {}
+        self._row_data = {}
+
+        page = tk.Frame(self.content_frame, bg=COLORS["bg"])
+        page.pack(fill=tk.BOTH, expand=True, padx=28, pady=(22, 24))
+
+        header = tk.Frame(page, bg=COLORS["bg"])
+        header.pack(fill=tk.X)
+
+        title_box = tk.Frame(header, bg=COLORS["bg"])
+        title_box.pack(side=tk.LEFT)
+        tk.Label(
+            title_box,
+            text="代理管理",
+            font=(FONT_FAMILY, 17, "bold"),
+            bg=COLORS["bg"],
+            fg=COLORS["text"],
+            anchor="w",
+        ).pack(anchor=tk.W)
+        tk.Label(
+            title_box,
+            text="管理内网服务的隧道与端口映射，修改后自动热重载",
+            font=FONT_SMALL,
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            anchor="w",
+        ).pack(anchor=tk.W, pady=(3, 0))
+
+        actions = tk.Frame(header, bg=COLORS["bg"])
+        actions.pack(side=tk.RIGHT)
+        Button(
+            actions,
+            text="新增代理",
+            icon="plus",
+            style="primary",
+            size="md",
+            surface=COLORS["bg"],
+            command=self.add_proxy,
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+        Button(
+            actions,
+            text="刷新",
+            icon="refresh",
+            style="secondary",
+            size="md",
+            surface=COLORS["bg"],
+            command=self.refresh_proxy_list,
+        ).pack(side=tk.RIGHT)
+
+        # 统计卡片
+        stats_row = tk.Frame(page, bg=COLORS["bg"])
+        stats_row.pack(fill=tk.X, pady=(16, 0))
+        stats_row.grid_columnconfigure(0, weight=1, uniform="stat")
+        stats_row.grid_columnconfigure(1, weight=1, uniform="stat")
+        stats_row.grid_columnconfigure(2, weight=1, uniform="stat")
+
+        stat_specs = (
+            ("total", "layers", "全部规则", COLORS["primary_soft"], COLORS["primary"]),
+            ("running", "activity", "运行中", COLORS["success_soft"], COLORS["success"]),
+            ("disabled", "power", "已禁用", "#EEF2F7", "#64748B"),
+        )
+        for idx, (key, icon, label, soft, strong) in enumerate(stat_specs):
+            tile = Card(
+                stats_row,
+                padding=(14, 12),
+                autosize=True,
+                radius=12,
+            )
+            tile.grid(
+                row=0,
+                column=idx,
+                sticky="ew",
+                padx=(0 if idx == 0 else 6, 0 if idx == 2 else 6),
+            )
+            tbody = tile.body
+            icon_badge(tbody, icon, soft, strong, surface=COLORS["surface"], size=38, icon_size=18, radius=11).pack(side=tk.LEFT)
+            text_box = tk.Frame(tbody, bg=COLORS["surface"])
+            text_box.pack(side=tk.LEFT, padx=(11, 0))
+            value_label = tk.Label(
+                text_box,
+                text="0",
+                font=(FONT_FAMILY, 15, "bold"),
+                bg=COLORS["surface"],
+                fg=COLORS["text"],
+                anchor="w",
+            )
+            value_label.pack(anchor=tk.W)
+            tk.Label(
+                text_box,
+                text=label,
+                font=FONT_TINY,
+                bg=COLORS["surface"],
+                fg=COLORS["muted"],
+                anchor="w",
+            ).pack(anchor=tk.W)
+            self._stats_labels[key] = value_label
+
+        # 列表卡片
+        list_card = Card(page, padding=(12, 10))
+        list_card.pack(fill=tk.BOTH, expand=True, pady=(16, 0))
+        self.list_frame = list_card.body
+
+        table_header = tk.Frame(self.list_frame, bg=COLORS["surface"], height=32)
+        table_header.pack(fill=tk.X, padx=(2, 10))
+        table_header.pack_propagate(False)
+        self._configure_columns(table_header)
+        headers = ("名称", "类型", "状态", "本地地址", "远程地址", "启用", "操作")
+        for idx, text in enumerate(headers):
+            padx = (6, 4) if idx in (0, 5, 6) else (0, 4)
+            anchor = "center" if idx == 6 else "w"
+            tk.Label(
+                table_header,
+                text=text,
+                font=FONT_TINY_BOLD,
+                bg=COLORS["surface"],
+                fg=COLORS["muted"],
+                anchor=anchor,
+            ).grid(row=0, column=idx, sticky="w" if anchor == "w" else "", padx=padx)
+
+        tk.Frame(self.list_frame, bg="#EEF1F7", height=1).pack(fill=tk.X, padx=(2, 10))
+
+        self._scroll = ScrollFrame(self.list_frame, bg=COLORS["surface"])
+        self._scroll.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
+        self.rows_container = self._scroll.inner
+
+        self.refresh_proxy_list()
+
+    # ------------------------------------------------------------------
+    # 列表渲染
+    # ------------------------------------------------------------------
+    def refresh_proxy_list(self, force=False):
         """刷新代理列表（配置文件 + 运行状态，禁用代理也会显示）"""
-        if not self.proxy_tree:
+        if not self._page_alive():
             return
-        
-        # 清空现有列表
-        for item in self.proxy_tree.get_children():
-            self.proxy_tree.delete(item)
 
         config = load_frpc_toml() or {}
         config_proxies = config.get('proxies', []) or []
 
-        # 运行状态按名称索引
         status_by_name = {}
         status = get_proxy_status() or {}
         status_error = status.get('error') if isinstance(status, dict) else None
@@ -279,29 +396,28 @@ class ProxyManager:
             for proxy_type, proxy_list in status.items():
                 if isinstance(proxy_list, list):
                     for proxy in proxy_list:
-                        name = str(proxy.get('name', ''))
-                        if name:
-                            status_by_name[name] = proxy
+                        if isinstance(proxy, dict):
+                            name = str(proxy.get('name', ''))
+                            if name:
+                                status_by_name[name] = proxy
 
-        # 以配置文件为准展示，确保关闭后数据仍可见
-        proxy_count = 0
+        items = []
         for proxy in config_proxies:
             name = str(proxy.get('name', ''))
             if not name:
                 continue
-            ptype = proxy.get('type', '')
+            ptype = str(proxy.get('type', '')).lower()
             enabled = bool(proxy.get('enabled', True))
-            enabled_text = '开' if enabled else '关'
             runtime = status_by_name.get(name)
 
             if not enabled:
-                status_text = '已禁用'
+                status_text, tone = "已禁用", "muted"
             elif runtime:
-                status_text = self._display_status_text(runtime.get('status', 'unknown'))
+                status_text, tone = self._status_display(runtime.get('status', 'unknown'))
             elif status_error:
-                status_text = status_error
+                status_text, tone = "异常", "danger"
             else:
-                status_text = '未知'
+                status_text, tone = "未知", "muted"
 
             if runtime:
                 local_addr = runtime.get('local_addr') or self._format_local_addr(proxy)
@@ -310,99 +426,368 @@ class ProxyManager:
                 local_addr = self._format_local_addr(proxy)
                 remote_addr = self._format_remote_addr(proxy)
 
-            self.proxy_tree.insert(
-                '',
-                tk.END,
-                values=(name, ptype, enabled_text, status_text, local_addr, remote_addr),
-                tags=(name,),
-            )
-            proxy_count += 1
+            items.append({
+                "name": name,
+                "type": ptype,
+                "enabled": enabled,
+                "status_text": status_text,
+                "tone": tone,
+                "local": local_addr or "—",
+                "remote": remote_addr or "—",
+            })
 
-        if proxy_count == 0:
-            empty_status = status_error or '暂无代理'
-            self.proxy_tree.insert('', tk.END, values=('', '', '', empty_status, '', ''))
+        self._update_stats(items)
 
-    def _display_status_text(self, status_text):
-        """将 frpc 中间态文案转为更友好的展示"""
-        if status_text is None:
-            return ''
-        raw = str(status_text).strip()
-        if raw.lower() in _PENDING_PROXY_STATUSES:
-            return '启动中'
-        return raw
+        sig = (
+            status_error,
+            bool(config_proxies),  # 配置中是否存在条目（区分空状态）
+            tuple(
+                (i["name"], i["type"], i["enabled"], i["status_text"], i["tone"], i["local"], i["remote"])
+                for i in items
+            ),
+        )
+        if not force and sig == self._render_sig and self._rows:
+            return
+        self._render_sig = sig
+        self._render_rows(items)
 
-    def _is_proxy_status_pending(self, proxy_name):
-        """判断指定代理是否仍处于启动中间态"""
-        status = get_proxy_status() or {}
-        if not isinstance(status, dict) or status.get('error'):
-            return False
-        for proxy_list in status.values():
-            if not isinstance(proxy_list, list):
+    def _update_stats(self, items):
+        total = len(items)
+        running = sum(1 for i in items if i["enabled"] and i["tone"] == "success")
+        disabled = sum(1 for i in items if not i["enabled"])
+        for key, value in (("total", total), ("running", running), ("disabled", disabled)):
+            label = self._stats_labels.get(key)
+            if label is not None:
+                try:
+                    label.config(text=str(value))
+                except tk.TclError:
+                    pass
+
+    def _render_rows(self, items):
+        for widget in self.rows_container.winfo_children():
+            widget.destroy()
+        self._rows = {}
+        self._row_data = {}
+
+        names = {item["name"] for item in items}
+        if self.selected_name not in names:
+            self.selected_name = None
+
+        if not items:
+            self._build_empty_state()
+            return
+
+        for item in items:
+            self._build_row(item)
+        self._repaint_rows()
+        self._scroll.canvas.yview_moveto(0)
+
+    def _build_empty_state(self):
+        holder = tk.Frame(self.rows_container, bg=COLORS["surface"])
+        holder.pack(fill=tk.BOTH, expand=True, pady=(46, 40))
+
+        badge = icon_badge(
+            holder,
+            "layers",
+            COLORS["primary_soft"],
+            COLORS["primary"],
+            surface=COLORS["surface"],
+            size=72,
+            icon_size=32,
+            radius=22,
+        )
+        badge.pack()
+        tk.Label(
+            holder,
+            text="还没有代理规则",
+            font=(FONT_FAMILY, 13, "bold"),
+            bg=COLORS["surface"],
+            fg=COLORS["text"],
+        ).pack(pady=(16, 0))
+        tk.Label(
+            holder,
+            text="添加第一条代理规则，把内网服务安全地映射到公网",
+            font=FONT_SMALL,
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+        ).pack(pady=(6, 0))
+        Button(
+            holder,
+            text="新增代理",
+            icon="plus",
+            style="primary",
+            size="md",
+            surface=COLORS["surface"],
+            command=self.add_proxy,
+        ).pack(pady=(18, 0))
+
+    def _build_row(self, item):
+        name = item["name"]
+        surface = COLORS["surface"]
+        wrapper = tk.Frame(self.rows_container, bg=surface)
+        wrapper.pack(fill=tk.X)
+
+        row = tk.Frame(wrapper, bg=surface, height=56)
+        row.pack(fill=tk.X, padx=(2, 6))
+        row.pack_propagate(False)
+        row.grid_rowconfigure(0, weight=1)
+        self._configure_columns(row)
+
+        bg_widgets = [wrapper, row]
+
+        name_label = tk.Label(
+            row,
+            text=name,
+            font=FONT_BODY_BOLD,
+            bg=surface,
+            fg=COLORS["text"],
+            anchor="w",
+        )
+        name_label.grid(row=0, column=0, sticky="w", padx=(6, 4))
+        bg_widgets.append(name_label)
+
+        type_bg, type_fg = TYPE_STYLE.get(item["type"], ("#EEF2F7", "#475569"))
+        type_pill = Pill(
+            row,
+            text=item["type"].upper() or "—",
+            fg=type_fg,
+            bg=type_bg,
+            surface=surface,
+            height=22,
+            font=FONT_TINY_BOLD,
+            padx=8,
+        )
+        type_pill.grid(row=0, column=1, sticky="w", padx=(0, 4))
+        bg_widgets.append(type_pill)
+
+        tone = TONES.get(item["tone"], TONES["muted"])
+        status_pill = Pill(
+            row,
+            text=item["status_text"],
+            fg=tone["fg"],
+            bg=tone["soft"],
+            dot=tone["dot"],
+            surface=surface,
+            height=24,
+            font=FONT_SMALL_BOLD,
+            padx=9,
+        )
+        status_pill.grid(row=0, column=2, sticky="w", padx=(0, 4))
+        bg_widgets.append(status_pill)
+
+        local_label = tk.Label(
+            row,
+            text=item["local"],
+            font=FONT_SMALL,
+            bg=surface,
+            fg=COLORS["text_secondary"],
+            anchor="w",
+        )
+        local_label.grid(row=0, column=3, sticky="w", padx=(0, 4))
+        bg_widgets.append(local_label)
+
+        remote_label = tk.Label(
+            row,
+            text=item["remote"],
+            font=FONT_SMALL,
+            bg=surface,
+            fg=COLORS["text"],
+            anchor="w",
+        )
+        remote_label.grid(row=0, column=4, sticky="w", padx=(0, 4))
+        bg_widgets.append(remote_label)
+
+        toggle = ToggleSwitch(
+            row,
+            value=item["enabled"],
+            surface=surface,
+            command=lambda value, n=name: self._on_row_toggle(n, value),
+        )
+        toggle.grid(row=0, column=5, sticky="w")
+        bg_widgets.append(toggle)
+
+        action_box = tk.Frame(row, bg=surface)
+        action_box.grid(row=0, column=6, sticky="w")
+        bg_widgets.append(action_box)
+        edit_btn = IconButton(
+            action_box,
+            icon="edit",
+            size=28,
+            icon_size=15,
+            surface=surface,
+            command=lambda n=name: self._edit_by_name(n),
+        )
+        edit_btn.pack(side=tk.LEFT, padx=(0, 2))
+        delete_btn = IconButton(
+            action_box,
+            icon="trash",
+            size=28,
+            icon_size=15,
+            style="danger",
+            surface=surface,
+            command=lambda n=name: self._delete_by_name(n),
+        )
+        delete_btn.pack(side=tk.LEFT)
+        bg_widgets.extend([edit_btn, delete_btn])
+
+        tk.Frame(wrapper, bg="#EEF1F7", height=1).pack(fill=tk.X, padx=(6, 8))
+
+        record = {
+            "wrapper": wrapper,
+            "row": row,
+            "bg_widgets": bg_widgets,
+            "hover": False,
+            "toggle": toggle,
+        }
+        self._rows[name] = record
+        self._row_data[name] = item
+
+        # 绑定交互事件
+        for widget in _walk_widgets(wrapper):
+            if isinstance(widget, tk.Frame) and widget.cget("bg") == "#EEF1F7":
                 continue
-            for proxy in proxy_list:
-                if str(proxy.get('name', '')) != str(proxy_name):
-                    continue
-                return str(proxy.get('status', '')).strip().lower() in _PENDING_PROXY_STATUSES
-        # 已启用但尚未出现在 status 接口中，视为仍在启动
-        return True
+            widget.bind("<Button-1>", lambda e, n=name: self._select(n), add="+")
+            widget.bind("<Double-1>", lambda e, n=name: self._edit_by_name(n), add="+")
+            widget.bind("<Button-3>", lambda e, n=name: self._on_row_context(n, e), add="+")
+            widget.bind("<Enter>", lambda e, n=name: self._hover_in(n), add="+")
+            widget.bind("<Leave>", lambda e, n=name: self._hover_out(n), add="+")
 
-    def _cancel_status_settle_refresh(self):
-        """取消进行中的状态稳定轮询"""
-        after_id = getattr(self, '_status_refresh_after_id', None)
-        if not after_id:
+    def _paint_row(self, name, color):
+        record = self._rows.get(name)
+        if not record:
+            return
+        for widget in record["bg_widgets"]:
+            try:
+                if isinstance(widget, IconButton):
+                    widget.set_surface(color)
+                elif isinstance(widget, ToggleSwitch):
+                    widget.set_bg(color)
+                else:
+                    widget.configure(bg=color)
+            except tk.TclError:
+                pass
+
+    def _repaint_rows(self):
+        for name in self._rows:
+            color = COLORS["primary_soft"] if name == self.selected_name else COLORS["surface"]
+            self._paint_row(name, color)
+
+    def _select(self, name):
+        if name == self.selected_name or name not in self._rows:
+            return
+        previous = self.selected_name
+        self.selected_name = name
+        if previous in self._rows:
+            self._rows[previous]["hover"] = False
+            self._paint_row(previous, COLORS["surface"])
+        self._paint_row(name, COLORS["primary_soft"])
+
+    def _hover_in(self, name):
+        record = self._rows.get(name)
+        if not record or self.selected_name == name or record["hover"]:
+            return
+        record["hover"] = True
+        self._paint_row(name, "#F8FAFC")
+
+    def _hover_out(self, name):
+        record = self._rows.get(name)
+        if not record or not record["hover"]:
+            return
+        self.parent_window.after(25, lambda: self._hover_check(name))
+
+    def _hover_check(self, name):
+        record = self._rows.get(name)
+        if not record:
             return
         try:
-            self.parent_window.after_cancel(after_id)
+            wrapper = record["wrapper"]
+            if not wrapper.winfo_exists():
+                return
+            x, y = wrapper.winfo_pointerxy()
+            widget = wrapper.winfo_containing(x, y)
+            inside = False
+            cur = widget
+            while cur is not None:
+                if cur is wrapper:
+                    inside = True
+                    break
+                cur = getattr(cur, "master", None)
+            if inside:
+                return
         except Exception:
             pass
-        self._status_refresh_after_id = None
+        record["hover"] = False
+        color = COLORS["primary_soft"] if self.selected_name == name else COLORS["surface"]
+        self._paint_row(name, color)
 
-    def _schedule_status_settle_refresh(self, proxy_name, attempts=8, interval_ms=500):
-        """
-        启用/重载后状态常短暂为 wait start，延迟轮询直到稳定。
-        """
-        self._cancel_status_settle_refresh()
-
-        def poll(remaining):
-            self._status_refresh_after_id = None
-            if not self.proxy_tree:
-                return
-            try:
-                if not self.proxy_tree.winfo_exists():
-                    return
-            except Exception:
-                return
-
-            self.refresh_proxy_list()
-            if remaining <= 1:
-                return
-            if self._is_proxy_status_pending(proxy_name):
-                self._status_refresh_after_id = self.parent_window.after(
-                    interval_ms,
-                    lambda: poll(remaining - 1),
-                )
-
-        # 先给 frpc 一点时间完成启动，再开始轮询
-        self._status_refresh_after_id = self.parent_window.after(
-            interval_ms,
-            lambda: poll(attempts),
-        )
-
+    # ------------------------------------------------------------------
+    # 选中项操作
+    # ------------------------------------------------------------------
     def _get_selected_proxy_name(self):
-        """获取当前选中的代理名称"""
-        if not self.proxy_tree:
-            return None
-        selection = self.proxy_tree.selection()
-        if not selection:
-            return None
-        item = self.proxy_tree.item(selection[0])
-        values = item.get('values') or []
-        if not values:
-            return None
-        proxy_name = str(values[0]).strip()
-        if not proxy_name or proxy_name in ('暂无代理',):
-            return None
-        return proxy_name
+        if self.selected_name and self.selected_name in self._row_data:
+            return self.selected_name
+        return None
+
+    def _edit_by_name(self, name):
+        self._select(name)
+        self.edit_proxy()
+
+    def _delete_by_name(self, name):
+        self._select(name)
+        self.delete_proxy()
+
+    def _on_row_toggle(self, name, new_value):
+        self._select(name)
+        self._apply_toggle(name, new_value)
+
+    def _apply_toggle(self, proxy_name, enabled):
+        """将指定代理设置为启用/禁用并热重载"""
+        config = load_frpc_toml()
+        if not config or not config.get('proxies'):
+            self.refresh_proxy_list(force=True)
+            messagebox.showerror("错误", "无法读取配置文件")
+            return
+        target = None
+        for proxy in config['proxies']:
+            if str(proxy.get('name', '')) == proxy_name:
+                target = proxy
+                break
+        if not target:
+            self.refresh_proxy_list(force=True)
+            messagebox.showwarning("提示", f"未找到代理 '{proxy_name}'")
+            return
+
+        target['enabled'] = bool(enabled)
+        action = '启用' if target['enabled'] else '禁用'
+        try:
+            result = self._write_config_with_proxies(config)
+            self.refresh_proxy_list(force=True)
+            if 'error' in result:
+                messagebox.showerror(
+                    "错误",
+                    f"本地配置已{action}，但同步到服务失败: {result['error']}\n请检查服务后点击刷新或再次切换。",
+                )
+            elif 'reload_error' in result:
+                error_msg = f"代理已{action}，但重载失败:\n{result['reload_error']}"
+                if result.get('reload_response'):
+                    error_msg += f"\n\n详细信息: {result['reload_response']}"
+                messagebox.showerror("重载失败", error_msg)
+            else:
+                if target['enabled']:
+                    self._schedule_status_settle_refresh(proxy_name)
+                self._notify(f"代理 '{proxy_name}' 已{action}")
+        except Exception as e:
+            self.refresh_proxy_list(force=True)
+            messagebox.showerror("错误", f"{action}失败: {str(e)}")
+
+    def toggle_proxy_enabled(self):
+        """切换选中代理的启用状态：关闭后不穿透，配置数据保留"""
+        proxy_name = self._get_selected_proxy_name()
+        if not proxy_name:
+            messagebox.showwarning("提示", "请先选择要切换开关的代理")
+            return
+        item = self._row_data.get(proxy_name) or {}
+        self._apply_toggle(proxy_name, not bool(item.get("enabled", True)))
 
     def _write_config_with_proxies(self, config):
         """根据当前配置重写 frpc.toml 并通过 API 重载"""
@@ -429,534 +814,604 @@ class ProxyManager:
         new_content = read_frpc_toml_content()
         return write_config_file(new_content, auto_reload=True)
 
-    def toggle_proxy_enabled(self):
-        """切换代理启用状态：关闭后不穿透，配置数据保留"""
-        proxy_name = self._get_selected_proxy_name()
-        if not proxy_name:
-            messagebox.showwarning("提示", "请先选择要切换开关的代理")
+    # ------------------------------------------------------------------
+    # 状态轮询
+    # ------------------------------------------------------------------
+    def _is_proxy_status_pending(self, proxy_name):
+        status = get_proxy_status() or {}
+        if not isinstance(status, dict) or status.get('error'):
+            return False
+        for proxy_list in status.values():
+            if not isinstance(proxy_list, list):
+                continue
+            for proxy in proxy_list:
+                if str(proxy.get('name', '')) != str(proxy_name):
+                    continue
+                return str(proxy.get('status', '')).strip().lower() in _PENDING_PROXY_STATUSES
+        return True
+
+    def _cancel_status_settle_refresh(self):
+        after_id = getattr(self, '_status_refresh_after_id', None)
+        if not after_id:
             return
-
-        config = load_frpc_toml()
-        if not config or not config.get('proxies'):
-            messagebox.showerror("错误", "无法读取配置文件")
-            return
-
-        target = None
-        for proxy in config['proxies']:
-            if str(proxy.get('name', '')) == proxy_name:
-                target = proxy
-                break
-
-        if not target:
-            messagebox.showwarning("提示", f"未找到代理 '{proxy_name}'")
-            return
-
-        current_enabled = bool(target.get('enabled', True))
-        target['enabled'] = not current_enabled
-        action = '启用' if target['enabled'] else '禁用'
-
         try:
-            result = self._write_config_with_proxies(config)
-            # 本地文件已先写入，无论 API 成败都刷新列表以反映磁盘状态
+            self.parent_window.after_cancel(after_id)
+        except Exception:
+            pass
+        self._status_refresh_after_id = None
+
+    def _schedule_status_settle_refresh(self, proxy_name, attempts=8, interval_ms=500):
+        """启用/重载后状态常短暂为 wait start，延迟轮询直到稳定"""
+        self._cancel_status_settle_refresh()
+
+        def poll(remaining):
+            self._status_refresh_after_id = None
+            if not self._page_alive():
+                return
             self.refresh_proxy_list()
-            if 'error' in result:
-                messagebox.showerror(
-                    "错误",
-                    f"本地配置已{action}，但同步到服务失败: {result['error']}\n请检查服务后点击刷新或再次切换。"
+            if remaining <= 1:
+                return
+            if self._is_proxy_status_pending(proxy_name):
+                self._status_refresh_after_id = self.parent_window.after(
+                    interval_ms,
+                    lambda: poll(remaining - 1),
                 )
-            elif 'reload_error' in result:
-                error_msg = f"代理已{action}，但重载失败:\n{result['reload_error']}"
-                if result.get('reload_response'):
-                    error_msg += f"\n\n详细信息: {result['reload_response']}"
-                messagebox.showerror("重载失败", error_msg)
-            else:
-                # 启用后 status 常短暂返回 wait start，延迟轮询到稳定状态
-                if target['enabled']:
-                    self._schedule_status_settle_refresh(proxy_name)
-                messagebox.showinfo("成功", f"代理 '{proxy_name}' 已{action}")
-        except Exception as e:
-            self.refresh_proxy_list()
-            messagebox.showerror("错误", f"{action}失败: {str(e)}")
-    
-    def show_context_menu(self, event):
-        """显示右键菜单"""
-        # 获取点击位置对应的项
-        item = self.proxy_tree.identify_row(event.y)
+
+        self._status_refresh_after_id = self.parent_window.after(
+            interval_ms,
+            lambda: poll(attempts),
+        )
+
+    # ------------------------------------------------------------------
+    # 右键菜单 / 复制
+    # ------------------------------------------------------------------
+    def _on_row_context(self, name, event):
+        self._select(name)
+        item = self._row_data.get(name)
         if not item:
             return
-        
-        # 选中该项
-        self.proxy_tree.selection_set(item)
-        
-        # 获取该项的值
-        item_values = self.proxy_tree.item(item, 'values')
-        if not item_values or len(item_values) < 6:
-            return
-        
-        proxy_name = item_values[0]
-        if not proxy_name or str(proxy_name).strip() in ('', '暂无代理'):
-            return
-        
-        enabled_text = item_values[2]
-        remote_addr = item_values[5]  # remote_addr 在第6列（索引5）
-        
-        # 创建右键菜单
-        context_menu = tk.Menu(self.parent_window, tearoff=0)
-        context_menu.add_command(
-            label="编辑",
-            command=self.edit_proxy
+        menu = tk.Menu(
+            self.parent_window,
+            tearoff=0,
+            bg=COLORS["surface"],
+            fg=COLORS["text"],
+            activebackground=COLORS["primary_soft"],
+            activeforeground=COLORS["primary"],
+            font=FONT_SMALL,
+            bd=0,
+            relief="flat",
         )
-        toggle_label = "禁用（保留配置）" if enabled_text == '开' else "启用"
-        context_menu.add_command(
-            label=toggle_label,
-            command=self.toggle_proxy_enabled
-        )
-        if remote_addr and remote_addr.strip():
-            context_menu.add_separator()
-            # 使用 functools.partial 或直接定义函数来避免 lambda 闭包问题
-            def copy_remote_addr():
-                self.copy_to_clipboard(remote_addr)
-            
-            context_menu.add_command(
-                label=f"复制远程地址: {remote_addr}",
-                command=copy_remote_addr
+        menu.add_command(label="编辑代理", command=self.edit_proxy)
+        toggle_label = "禁用代理（保留配置）" if item.get("enabled") else "启用代理"
+        menu.add_command(label=toggle_label, command=self.toggle_proxy_enabled)
+        remote = item.get("remote")
+        if remote and remote != "—":
+            menu.add_separator()
+            menu.add_command(
+                label=f"复制远程地址：{remote}",
+                command=lambda r=remote: self.copy_to_clipboard(r),
             )
-        
-        # 显示菜单
         try:
-            context_menu.tk_popup(event.x_root, event.y_root)
+            menu.tk_popup(event.x_root, event.y_root)
         finally:
-            # 延迟销毁菜单，确保命令能够执行
-            self.parent_window.after(100, context_menu.destroy)
-    
+            self.parent_window.after(150, menu.destroy)
+
     def copy_to_clipboard(self, text):
         """复制文本到剪贴板"""
-        import subprocess
-        import sys
-        
-        # 优先使用 Windows 的 clip 命令（最可靠）
         if sys.platform == 'win32':
             try:
-                # 使用 subprocess.run 更简单可靠
-                result = subprocess.run(
+                subprocess.run(
                     ['clip'],
                     input=text.encode('utf-8'),
                     check=True,
-                    creationflags=subprocess.CREATE_NO_WINDOW
+                    creationflags=subprocess.CREATE_NO_WINDOW,
                 )
-                messagebox.showinfo("成功", f"已复制到剪贴板: {text}")
+                self._notify(f"已复制到剪贴板：{text}")
                 return
-            except subprocess.CalledProcessError:
-                pass  # 如果失败，尝试其他方法
             except Exception:
-                pass  # 如果失败，尝试其他方法
-        
-        # 备用方法: 使用 Tkinter 剪贴板
+                pass
         try:
             self.parent_window.clipboard_clear()
             self.parent_window.clipboard_append(text)
-            # 在 Windows 上需要调用 update() 确保剪贴板操作完成
             self.parent_window.update()
-            messagebox.showinfo("成功", f"已复制到剪贴板: {text}")
+            self._notify(f"已复制到剪贴板：{text}")
         except Exception as e:
-            # 如果都失败了，显示错误信息并提示手动复制
             messagebox.showerror("错误", f"复制失败: {str(e)}\n\n请手动复制: {text}")
-    
+
+    # ------------------------------------------------------------------
+    # 新增 / 编辑 / 删除
+    # ------------------------------------------------------------------
     def add_proxy(self):
         """新增代理"""
         self.show_proxy_edit_dialog()
-    
+
     def edit_proxy(self, event=None):
-        """编辑代理"""
-        if not self.proxy_tree:
-            return
-        
-        # 双击时根据点击位置选中对应行
-        if event:
-            item_id = self.proxy_tree.identify_row(event.y)
-            if not item_id:
-                return
-            self.proxy_tree.selection_set(item_id)
-            self.proxy_tree.focus(item_id)
-        
-        selection = self.proxy_tree.selection()
-        if not selection:
+        """编辑选中的代理"""
+        proxy_name = self._get_selected_proxy_name()
+        if not proxy_name:
             messagebox.showwarning("提示", "请先选择要编辑的代理")
             return
-        
-        item = self.proxy_tree.item(selection[0])
-        proxy_name = item['values'][0] if item['values'] else None
-        
-        if not proxy_name or str(proxy_name).strip() in ('', '暂无代理'):
-            return
-        
-        proxy_name = str(proxy_name)
-        
-        # 从配置文件中读取代理信息
+
         config = load_frpc_toml()
         if not config:
             messagebox.showerror("错误", "无法读取配置文件")
             return
-        
+
         proxy_data = None
-        if 'proxies' in config:
-            for proxy in config['proxies']:
-                if str(proxy.get('name', '')) == proxy_name:
-                    proxy_data = proxy
-                    break
-        
+        for proxy in config.get('proxies', []) or []:
+            if str(proxy.get('name', '')) == proxy_name:
+                proxy_data = proxy
+                break
         if not proxy_data:
             messagebox.showwarning("提示", f"未在配置文件中找到代理 '{proxy_name}'")
             return
-        
         self.show_proxy_edit_dialog(proxy_data)
-    
+
     def delete_proxy(self):
-        """删除代理"""
-        if not self.proxy_tree:
-            return
-        
-        # 获取选中的项
-        selection = self.proxy_tree.selection()
-        if not selection:
+        """删除选中的代理"""
+        proxy_name = self._get_selected_proxy_name()
+        if not proxy_name:
             messagebox.showwarning("提示", "请先选择要删除的代理")
             return
-        
-        # 获取代理名称
-        item = self.proxy_tree.item(selection[0])
-        proxy_name = item['values'][0] if item['values'] else None
-        
-        if not proxy_name:
-            messagebox.showwarning("提示", "无法获取代理名称")
+
+        if not messagebox.askyesno("确认删除", f"确定要删除代理 '{proxy_name}' 吗？\n删除后配置将立即从 frpc.toml 中移除。"):
             return
-        
-        # 将代理名称转换为字符串（处理数字类型的 name）
-        proxy_name = str(proxy_name)
-        
-        # 确认删除
-        if not messagebox.askyesno("确认删除", f"确定要删除代理 '{proxy_name}' 吗？"):
-            return
-        
-        # 读取现有配置
+
         config = load_frpc_toml()
         if not config:
             messagebox.showerror("错误", "无法读取配置文件")
             return
-        
-        # 检查代理是否存在
-        if 'proxies' not in config or not config['proxies']:
+        if not config.get('proxies'):
             messagebox.showwarning("提示", "没有可删除的代理")
             return
-        
-        # 查找并删除代理（将配置中的 name 也转换为字符串进行比较）
+
         original_count = len(config['proxies'])
         config['proxies'] = [p for p in config['proxies'] if str(p.get('name', '')) != proxy_name]
-        
         if len(config['proxies']) == original_count:
             messagebox.showwarning("提示", f"未找到代理 '{proxy_name}'")
             return
-        
-        # 生成完整配置并写入
+
         try:
             result = self._write_config_with_proxies(config)
-
             if 'error' in result:
                 messagebox.showerror("错误", f"删除代理失败: {result['error']}")
             elif 'reload_error' in result:
-                # 配置写入成功，但重载失败
                 error_msg = f"代理已删除，但重载失败:\n{result['reload_error']}"
                 if result.get('reload_response'):
                     error_msg += f"\n\n详细信息: {result['reload_response']}"
                 messagebox.showerror("重载失败", error_msg)
-                self.refresh_proxy_list()
+                self.refresh_proxy_list(force=True)
             else:
-                messagebox.showinfo("成功", f"代理 '{proxy_name}' 已删除")
-                self.refresh_proxy_list()
+                self.selected_name = None
+                self._notify(f"代理 '{proxy_name}' 已删除")
+                self.refresh_proxy_list(force=True)
         except Exception as e:
             messagebox.showerror("错误", f"删除代理失败: {str(e)}")
-    
+
+    # ------------------------------------------------------------------
+    # 代理编辑对话框
+    # ------------------------------------------------------------------
     def show_proxy_edit_dialog(self, proxy_data=None):
-        """显示代理编辑对话框"""
+        """显示新增/编辑代理对话框"""
+        is_edit = proxy_data is not None
         dialog = tk.Toplevel(self.parent_window)
-        dialog.title("编辑代理" if proxy_data else "新增代理")
+        dialog.title("编辑代理" if is_edit else "新增代理")
         dialog.configure(bg=COLORS["bg"])
-        dialog.geometry("560x500")
         dialog.resizable(False, False)
         dialog.transient(self.parent_window)
         dialog.grab_set()
-        
-        # 居中显示
-        center_window(dialog)
-        
-        frame = ttk.Frame(dialog, padding="20")
-        frame.pack(fill=tk.BOTH, expand=True)
+        dialog.withdraw()
+        try:
+            apply_window_icon(dialog)
+        except Exception:
+            pass
 
-        # 全局开关：控制代理弹窗中是否显示“子域名”选项
+        DIALOG_W = 548
+        surface = COLORS["surface"]
+        outer = tk.Frame(dialog, bg=COLORS["bg"], padx=24, pady=16)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        # 标题
+        tk.Label(
+            outer,
+            text="编辑代理" if is_edit else "新增代理",
+            font=(FONT_FAMILY, 16, "bold"),
+            bg=COLORS["bg"],
+            fg=COLORS["text"],
+            anchor="w",
+        ).pack(fill=tk.X)
+        tk.Label(
+            outer,
+            text="配置内网服务与公网入口之间的映射关系",
+            font=FONT_SMALL,
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            anchor="w",
+        ).pack(fill=tk.X, pady=(3, 14))
+
+        form_card = Card(outer, padding=(18, 14), autosize=True, radius=14)
+        form_card.pack(fill=tk.X)
+        body = form_card.body
+
+        def make_label(parent, text):
+            return tk.Label(
+                parent,
+                text=text,
+                font=FONT_SMALL_BOLD,
+                bg=surface,
+                fg=COLORS["text_secondary"],
+                anchor="w",
+            )
+
+        def add_field(parent, label, pady=(0, 10), hint=None):
+            wrap = tk.Frame(parent, bg=surface)
+            wrap.pack(fill=tk.X, pady=pady)
+            make_label(wrap, label).pack(anchor=tk.W, pady=(0, 5))
+            slot = tk.Frame(wrap, bg=surface)
+            slot.pack(fill=tk.X)
+            if hint:
+                tk.Label(
+                    wrap,
+                    text=hint,
+                    font=FONT_TINY,
+                    bg=surface,
+                    fg=COLORS["muted"],
+                    anchor="w",
+                ).pack(anchor=tk.W, pady=(4, 0))
+            return slot
+
+        # 全局开关：控制是否显示“子域名”选项
         enable_subdomain = get_config_from_json('enable_subdomain', False)
-        
-        # 代理名称
-        ttk.Label(frame, text="名称:").grid(row=0, column=0, sticky=tk.W, pady=5)
-        name_entry = ttk.Entry(frame, width=30)
-        if proxy_data:
-            name_entry.insert(0, proxy_data.get('name', ''))
-            name_entry.config(state=tk.DISABLED)  # 编辑时名称不可修改
-        name_entry.grid(row=0, column=1, pady=5, padx=10)
-        
+
+        # 名称
+        name_slot = add_field(body, "代理名称")
+        name_entry = RoundedEntry(
+            name_slot,
+            value=str(proxy_data.get('name', '')) if is_edit else "",
+            width=460,
+            surface=surface,
+            placeholder="例如 webrtc、nas-web",
+        )
+        name_entry.pack(fill=tk.X)
+        if is_edit:
+            name_entry.set_state("disabled")
+
         # 代理类型
-        ttk.Label(frame, text="类型:").grid(row=1, column=0, sticky=tk.W, pady=5)
-        type_combo = ttk.Combobox(frame, width=27, state="readonly")
-        type_combo['values'] = ('tcp', 'udp', 'http', 'https', 'tcpmux', 'stcp', 'sudp', 'xtcp')
-        if proxy_data:
-            type_combo.set(proxy_data.get('type', 'tcp'))
-        else:
-            type_combo.set('tcp')
-        type_combo.grid(row=1, column=1, pady=5, padx=10, sticky=tk.W)
-        
-        # 是否启用（关闭后不穿透，配置数据保留）
-        ttk.Label(frame, text="启用穿透:").grid(row=2, column=0, sticky=tk.W, pady=5)
-        enabled_var = tk.BooleanVar()
-        enabled_var.set(proxy_data.get('enabled', True) if proxy_data else True)
-        enabled_check = ttk.Checkbutton(frame, text="关闭后保留配置，仅停止穿透", variable=enabled_var)
-        enabled_check.grid(row=2, column=1, pady=5, padx=10, sticky=tk.W)
-        
-        # 本地IP
-        ttk.Label(frame, text="本地IP:").grid(row=3, column=0, sticky=tk.W, pady=5)
-        local_ip_entry = ttk.Entry(frame, width=30)
-        if proxy_data and 'localIP' in proxy_data:
-            local_ip_entry.insert(0, proxy_data['localIP'])
-        local_ip_entry.grid(row=3, column=1, pady=5, padx=10)
-        
-        # 本地端口
-        ttk.Label(frame, text="本地端口:").grid(row=4, column=0, sticky=tk.W, pady=5)
-        local_port_entry = ttk.Entry(frame, width=30)
-        if proxy_data and 'localPort' in proxy_data:
-            local_port_entry.insert(0, str(proxy_data['localPort']))
-        local_port_entry.grid(row=4, column=1, pady=5, padx=10)
-        
-        # 远程端口（用于 tcp/udp）
-        remote_port_label = ttk.Label(frame, text="远程端口:")
-        remote_port_entry = ttk.Entry(frame, width=30)
-        if proxy_data and 'remotePort' in proxy_data:
-            remote_port_entry.insert(0, str(proxy_data['remotePort']))
-        
-        # 子域名（用于 http/https/tcpmux）
-        subdomain_label = ttk.Label(frame, text="子域名:")
-        subdomain_entry = ttk.Entry(frame, width=30)
-        if proxy_data and 'subdomain' in proxy_data:
-            subdomain_entry.insert(0, proxy_data['subdomain'])
-        
-        # 自定义域名（用于 http/https/tcpmux）
-        custom_domains_label = ttk.Label(frame, text="自定义域名(逗号分隔):")
-        custom_domains_entry = ttk.Entry(frame, width=30)
-        if proxy_data and 'customDomains' in proxy_data:
-            if isinstance(proxy_data['customDomains'], list):
-                custom_domains_entry.insert(0, ','.join(proxy_data['customDomains']))
-            else:
-                custom_domains_entry.insert(0, str(proxy_data['customDomains']))
-        
-        # 按钮框架（先创建，位置会动态调整）
-        button_frame = ttk.Frame(frame)
-        
-        def update_fields_by_type(*args):
-            """根据类型更新字段显示"""
-            ptype = type_combo.get()
-            
-            # 隐藏所有可选字段
-            remote_port_label.grid_remove()
-            remote_port_entry.grid_remove()
-            subdomain_label.grid_remove()
-            subdomain_entry.grid_remove()
-            custom_domains_label.grid_remove()
-            custom_domains_entry.grid_remove()
-            
-            # 根据类型显示相应字段
-            if ptype in ['tcp', 'udp']:
-                # tcp/udp 需要远程端口
-                remote_port_label.grid(row=5, column=0, sticky=tk.W, pady=5)
-                remote_port_entry.grid(row=5, column=1, pady=5, padx=10)
-                button_frame.grid(row=6, column=0, columnspan=2, pady=20)
-            elif ptype in ['http', 'https', 'tcpmux']:
-                # http/https/tcpmux 需要子域名或自定义域名
+        type_wrap = tk.Frame(body, bg=surface)
+        type_wrap.pack(fill=tk.X, pady=(0, 10))
+        make_label(type_wrap, "代理类型").pack(anchor=tk.W, pady=(0, 5))
+        initial_type = (proxy_data.get('type', 'tcp') if is_edit else 'tcp')
+        if initial_type not in PROXY_TYPES:
+            initial_type = 'tcp'
+        type_desc_var = tk.StringVar(value=TYPE_DESC.get(initial_type, ""))
+        type_chips = ChipGroup(
+            type_wrap,
+            PROXY_TYPES,
+            value=initial_type,
+            surface=surface,
+            cols=4,
+            height=34,
+            gap=8,
+        )
+        type_chips.pack(fill=tk.X)
+        tk.Label(
+            type_wrap,
+            textvariable=type_desc_var,
+            font=FONT_TINY,
+            bg=surface,
+            fg=COLORS["muted"],
+            anchor="w",
+        ).pack(fill=tk.X, pady=(7, 0))
+
+        # 本地地址
+        local_row = tk.Frame(body, bg=surface)
+        local_row.pack(fill=tk.X, pady=(0, 10))
+        local_row.grid_columnconfigure(0, weight=1, uniform="local")
+        local_row.grid_columnconfigure(1, weight=0, minsize=124)
+
+        ip_col = tk.Frame(local_row, bg=surface)
+        ip_col.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+        make_label(ip_col, "本地 IP 地址").pack(anchor=tk.W, pady=(0, 5))
+        local_ip_entry = RoundedEntry(
+            ip_col,
+            value=str(proxy_data.get('localIP', '')) if is_edit else "127.0.0.1",
+            width=300,
+            surface=surface,
+        )
+        local_ip_entry.pack(fill=tk.X)
+
+        port_col = tk.Frame(local_row, bg=surface)
+        port_col.grid(row=0, column=1, sticky="ew")
+        make_label(port_col, "本地端口").pack(anchor=tk.W, pady=(0, 5))
+        local_port_entry = RoundedEntry(
+            port_col,
+            value=str(proxy_data.get('localPort', '')) if is_edit else "",
+            width=114,
+            surface=surface,
+            placeholder="8080",
+        )
+        local_port_entry.pack(fill=tk.X)
+
+        # 动态字段容器
+        dyn = tk.Frame(body, bg=surface)
+        dyn.pack(fill=tk.X)
+        dyn_entries = {}
+
+        # 启用开关
+        enabled_row = tk.Frame(body, bg=surface)
+        enabled_row.pack(fill=tk.X, pady=(2, 0))
+        enabled_text = tk.Frame(enabled_row, bg=surface)
+        enabled_text.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Label(
+            enabled_text,
+            text="启用穿透",
+            font=FONT_SMALL_BOLD,
+            bg=surface,
+            fg=COLORS["text"],
+            anchor="w",
+        ).pack(anchor=tk.W)
+        tk.Label(
+            enabled_text,
+            text="关闭后保留配置，仅停止当前穿透",
+            font=FONT_TINY,
+            bg=surface,
+            fg=COLORS["muted"],
+            anchor="w",
+        ).pack(anchor=tk.W, pady=(2, 0))
+        enabled_toggle = ToggleSwitch(
+            enabled_row,
+            value=bool(proxy_data.get('enabled', True)) if is_edit else True,
+            surface=surface,
+        )
+        enabled_toggle.pack(side=tk.RIGHT)
+
+        def resize_dialog():
+            outer.update_idletasks()
+            need = form_card.body.winfo_reqheight() + 2 * 14
+            form_card.configure(height=need)
+            outer.update_idletasks()
+            height = outer.winfo_reqheight() + 2
+            x = (dialog.winfo_screenwidth() - DIALOG_W) // 2
+            y = max(20, (dialog.winfo_screenheight() - height) // 2 - 12)
+            dialog.geometry(f"{DIALOG_W}x{height}+{x}+{y}")
+
+        def build_dynamic(ptype=None):
+            ptype = ptype or type_chips.get()
+            for widget in dyn.winfo_children():
+                widget.destroy()
+            dyn_entries.clear()
+
+            if ptype in ('tcp', 'udp'):
+                min_port, max_port = get_port_range()
+                slot = add_field(dyn, "远程端口", pady=(0, 10))
+                entry = RoundedEntry(
+                    slot,
+                    value=str(proxy_data['remotePort']) if (is_edit and 'remotePort' in proxy_data) else "",
+                    width=460,
+                    surface=surface,
+                    placeholder=f"服务器公网端口（范围 {min_port}-{max_port}）",
+                )
+                entry.pack(fill=tk.X)
+                dyn_entries['remote_port'] = entry
+            elif ptype in ('http', 'https', 'tcpmux'):
                 if enable_subdomain:
-                    subdomain_label.grid(row=5, column=0, sticky=tk.W, pady=5)
-                    subdomain_entry.grid(row=5, column=1, pady=5, padx=10)
-                    custom_domains_label.grid(row=6, column=0, sticky=tk.W, pady=5)
-                    custom_domains_entry.grid(row=6, column=1, pady=5, padx=10)
-                    button_frame.grid(row=7, column=0, columnspan=2, pady=20)
-                else:
-                    # 不显示“子域名”，改为只显示自定义域名
-                    custom_domains_label.grid(row=5, column=0, sticky=tk.W, pady=5)
-                    custom_domains_entry.grid(row=5, column=1, pady=5, padx=10)
-                    button_frame.grid(row=6, column=0, columnspan=2, pady=20)
+                    slot = add_field(dyn, "子域名", pady=(0, 10))
+                    entry = RoundedEntry(
+                        slot,
+                        value=str(proxy_data.get('subdomain', '')) if is_edit else "",
+                        width=460,
+                        surface=surface,
+                        placeholder="例如 demo（需服务器已配置子域名）",
+                    )
+                    entry.pack(fill=tk.X)
+                    dyn_entries['subdomain'] = entry
+                custom_value = ""
+                if is_edit and 'customDomains' in proxy_data:
+                    domains = proxy_data['customDomains']
+                    if isinstance(domains, list):
+                        custom_value = ','.join(str(d) for d in domains)
+                    else:
+                        custom_value = str(domains)
+                label = "自定义域名（多个用英文逗号分隔）"
+                slot = add_field(
+                    dyn,
+                    label,
+                    pady=(0, 10),
+                    hint="子域名与自定义域名至少填写一项",
+                )
+                entry = RoundedEntry(
+                    slot,
+                    value=custom_value,
+                    width=460,
+                    surface=surface,
+                    placeholder="例如 demo.example.com",
+                )
+                entry.pack(fill=tk.X)
+                dyn_entries['custom_domains'] = entry
             else:
-                # stcp, sudp, xtcp 不需要额外字段
-                button_frame.grid(row=5, column=0, columnspan=2, pady=20)
-        
-        # 绑定类型变化事件
-        type_combo.bind('<<ComboboxSelected>>', update_fields_by_type)
-        
-        # 初始显示字段
-        if proxy_data:
-            update_fields_by_type()
-        else:
-            # 默认显示 tcp 的字段
-            remote_port_label.grid(row=5, column=0, sticky=tk.W, pady=5)
-            remote_port_entry.grid(row=5, column=1, pady=5, padx=10)
-            button_frame.grid(row=6, column=0, columnspan=2, pady=20)
-        
+                holder = tk.Frame(dyn, bg=surface)
+                holder.pack(fill=tk.X, pady=(0, 10))
+                icon_label(holder, "info", 14, COLORS["primary"], bg=surface).pack(side=tk.LEFT, anchor="n", pady=(1, 0))
+                tk.Label(
+                    holder,
+                    text=TYPE_DESC.get(ptype, "该类型无需额外端口或域名配置。"),
+                    font=FONT_TINY,
+                    bg=surface,
+                    fg=COLORS["muted"],
+                    justify=tk.LEFT,
+                    anchor="w",
+                    wraplength=420,
+                ).pack(side=tk.LEFT, padx=(7, 0))
+            resize_dialog()
+
+        def on_type_change(value):
+            type_desc_var.set(TYPE_DESC.get(value, ""))
+            build_dynamic(value)
+
+        type_chips._command = on_type_change
+
+        # 底部按钮
+        footer = tk.Frame(outer, bg=COLORS["bg"])
+        footer.pack(fill=tk.X, pady=(16, 0))
+        tk.Label(
+            footer,
+            text="保存后将自动写入 frpc.toml 并热重载",
+            font=FONT_TINY,
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+        ).pack(side=tk.LEFT)
+
         def save_proxy():
-            """保存代理配置"""
-            if proxy_data:
+            if is_edit:
                 name = str(proxy_data.get('name', '')).strip()
             else:
                 name = name_entry.get().strip()
-            ptype = type_combo.get().strip()
-            enabled = enabled_var.get()
+            ptype = type_chips.get()
+            enabled = enabled_toggle.get()
             local_ip = local_ip_entry.get().strip()
             local_port = local_port_entry.get().strip()
-            
-            # 验证必填项
+
             if not name:
-                messagebox.showerror("错误", "请输入代理名称")
+                messagebox.showerror("错误", "请输入代理名称", parent=dialog)
                 return
-            
             if not ptype:
-                messagebox.showerror("错误", "请选择代理类型")
+                messagebox.showerror("错误", "请选择代理类型", parent=dialog)
                 return
-            
             if not local_ip:
-                messagebox.showerror("错误", "请输入本地IP")
+                messagebox.showerror("错误", "请输入本地 IP", parent=dialog)
                 return
-            
-            # 校验本地 IP
             if not validate_ip_address(local_ip):
-                messagebox.showerror("错误", "本地 IP 格式不正确，请输入有效的 IPv4 地址")
+                messagebox.showerror("错误", "本地 IP 格式不正确，请输入有效的 IPv4 地址", parent=dialog)
                 return
-            
             if not local_port:
-                messagebox.showerror("错误", "请输入本地端口")
+                messagebox.showerror("错误", "请输入本地端口", parent=dialog)
                 return
-            
-            # 校验本地端口（1-65535）
             is_valid, local_port_int = validate_port(local_port, 1, 65535)
             if not is_valid:
-                messagebox.showerror("错误", "本地端口必须在 1-65535 之间")
+                messagebox.showerror("错误", "本地端口必须在 1-65535 之间", parent=dialog)
                 return
-            
-            # 构建代理配置
+
             new_proxy = {
                 'name': name,
                 'type': ptype,
                 'enabled': enabled,
                 'localIP': local_ip,
-                'localPort': local_port_int
+                'localPort': local_port_int,
             }
-            
-            # 根据类型验证和添加特定字段
+
             if ptype in ['tcp', 'udp']:
-                # tcp/udp 需要远程端口
-                remote_port = remote_port_entry.get().strip()
+                remote_entry = dyn_entries.get('remote_port')
+                remote_port = remote_entry.get().strip() if remote_entry is not None else ""
                 if not remote_port:
-                    messagebox.showerror("错误", "请输入远程端口")
+                    messagebox.showerror("错误", "请输入远程端口", parent=dialog)
                     return
-                
-                # 获取端口范围配置
                 min_port, max_port = get_port_range()
-                
-                # 校验远程端口是否在配置的范围内
                 is_valid, remote_port_int = validate_port(remote_port, min_port, max_port)
                 if not is_valid:
-                    messagebox.showerror("错误", f"远程端口必须在 {min_port}-{max_port} 之间（服务器端口范围）")
+                    messagebox.showerror(
+                        "错误",
+                        f"远程端口必须在 {min_port}-{max_port} 之间（服务器端口范围）",
+                        parent=dialog,
+                    )
                     return
-                
                 new_proxy['remotePort'] = remote_port_int
+
             elif ptype in ['http', 'https', 'tcpmux']:
-                # http/https/tcpmux 需要子域名或自定义域名
-                custom_domains = custom_domains_entry.get().strip()
-                existing_subdomain = proxy_data.get('subdomain', '').strip() if proxy_data else ''
+                sub_entry = dyn_entries.get('subdomain')
+                custom_entry = dyn_entries.get('custom_domains')
+                custom_domains = custom_entry.get().strip() if custom_entry is not None else ""
+                existing_subdomain = proxy_data.get('subdomain', '').strip() if is_edit else ""
 
                 if enable_subdomain:
-                    subdomain = subdomain_entry.get().strip()
+                    subdomain = sub_entry.get().strip() if sub_entry is not None else ""
                 else:
-                    # 未开启时不展示子域名输入框：
-                    # 1) 若用户未填写 customDomains，则沿用已有子域名（避免编辑时无法保存）
-                    # 2) 若用户填写了 customDomains，则不再写入子域名
-                    subdomain = existing_subdomain if not custom_domains else ''
-                
+                    subdomain = existing_subdomain if not custom_domains else ""
+
                 if not subdomain and not custom_domains:
                     if enable_subdomain:
-                        messagebox.showerror("错误", "请输入子域名或自定义域名（至少填写一个）")
+                        messagebox.showerror("错误", "请输入子域名或自定义域名（至少填写一个）", parent=dialog)
                     else:
-                        messagebox.showerror("错误", "请输入自定义域名（至少填写一个）")
+                        messagebox.showerror("错误", "请输入自定义域名（至少填写一个）", parent=dialog)
                     return
-                
+
                 if subdomain:
                     new_proxy['subdomain'] = subdomain
-                
                 if custom_domains:
-                    # 将逗号分隔的字符串转换为列表
                     domains_list = [d.strip() for d in custom_domains.split(',') if d.strip()]
                     if domains_list:
                         new_proxy['customDomains'] = domains_list
-            # stcp, sudp, xtcp 不需要额外字段
-            
-            # 编辑时保留原有 annotations
-            if proxy_data and proxy_data.get('annotations'):
+
+            if is_edit and proxy_data.get('annotations'):
                 new_proxy['annotations'] = proxy_data['annotations']
-            
-            # 读取现有配置
+
             config = load_frpc_toml()
             if not config:
-                messagebox.showerror("错误", "无法读取配置文件")
+                messagebox.showerror("错误", "无法读取配置文件", parent=dialog)
                 dialog.destroy()
                 return
-            
-            # 更新或添加代理
+
             if 'proxies' not in config:
                 config['proxies'] = []
-            
-            # 如果是编辑，先删除旧配置
-            if proxy_data:
+
+            if is_edit:
                 old_name = str(proxy_data.get('name', ''))
                 config['proxies'] = [p for p in config['proxies'] if str(p.get('name', '')) != old_name]
-            
-            # 检查名称是否已存在
+
             if any(str(p.get('name', '')) == name for p in config['proxies']):
-                messagebox.showerror("错误", f"代理名称 '{name}' 已存在")
+                messagebox.showerror("错误", f"代理名称 '{name}' 已存在", parent=dialog)
                 return
-            
-            # 添加新代理
+
             config['proxies'].append(new_proxy)
-            
-            # 生成完整配置并写入
+
             try:
                 result = self._write_config_with_proxies(config)
-
                 if 'error' in result:
-                    messagebox.showerror("错误", f"写入配置失败: {result['error']}")
+                    messagebox.showerror("错误", f"写入配置失败: {result['error']}", parent=dialog)
                 elif 'reload_error' in result:
-                    # 配置写入成功，但重载失败
                     error_msg = f"配置已保存，但重载失败:\n{result['reload_error']}"
                     if result.get('reload_response'):
                         error_msg += f"\n\n详细信息: {result['reload_response']}"
-                    messagebox.showerror("重载失败", error_msg)
+                    messagebox.showerror("重载失败", error_msg, parent=dialog)
                     dialog.destroy()
-                    self.refresh_proxy_list()
+                    self.selected_name = name
+                    self.refresh_proxy_list(force=True)
                 else:
-                    action = "更新" if proxy_data else "保存"
-                    messagebox.showinfo("成功", result.get('message', f'代理配置已{action}并重载'))
+                    action = "更新" if is_edit else "保存"
                     dialog.destroy()
-                    self.refresh_proxy_list()
+                    self.selected_name = name
+                    self.refresh_proxy_list(force=True)
+                    self._notify(result.get('message', f'代理配置已{action}并重载'))
                     if enabled:
                         self._schedule_status_settle_refresh(name)
             except Exception as e:
-                messagebox.showerror("错误", f"保存配置失败: {str(e)}")
-        
-        # 按钮已在 update_fields_by_type 中创建和定位
-        save_button = ttk.Button(button_frame, text="保存", command=save_proxy)
-        save_button.pack(side=tk.LEFT, padx=10)
-        
-        cancel_button = ttk.Button(button_frame, text="取消", command=dialog.destroy)
-        cancel_button.pack(side=tk.LEFT, padx=10)
-        
+                messagebox.showerror("错误", f"保存配置失败: {str(e)}", parent=dialog)
+
+        Button(
+            footer,
+            text="保存",
+            icon="check",
+            style="primary",
+            size="md",
+            width=96,
+            surface=COLORS["bg"],
+            command=save_proxy,
+        ).pack(side=tk.RIGHT)
+        Button(
+            footer,
+            text="取消",
+            style="secondary",
+            size="md",
+            width=86,
+            surface=COLORS["bg"],
+            command=dialog.destroy,
+        ).pack(side=tk.RIGHT, padx=(0, 8))
+
+        dialog.bind("<Escape>", lambda _e: dialog.destroy())
+
+        build_dynamic(initial_type)
+        resize_dialog()
+        dialog.deiconify()
+        dialog.lift()
+        if not is_edit:
+            dialog.after(60, name_entry.focus_set_entry)
         dialog.focus_set()

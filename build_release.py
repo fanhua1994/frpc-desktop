@@ -54,6 +54,8 @@ def main():
         f"--add-data={RELEASE_INFO_FILE}{data_sep}.",
         "--collect-all",
         "requests",
+        "--collect-all",
+        "PIL",
         ENTRY_SCRIPT,
     ]
 
