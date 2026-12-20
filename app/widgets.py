@@ -448,10 +448,14 @@ class Button(tk.Canvas):
             state = str(kw.pop("state"))
             self._state = "disabled" if state in ("disabled", str(tk.DISABLED)) else "normal"
             redraw = True
-        text_changed = False
+        layout_changed = False
         if "text" in kw:
             self._text = str(kw.pop("text"))
-            text_changed = True
+            layout_changed = True
+            redraw = True
+        if "icon" in kw:
+            self._icon = kw.pop("icon") or None
+            layout_changed = True
             redraw = True
         if "command" in kw:
             self._command = kw.pop("command")
@@ -460,7 +464,7 @@ class Button(tk.Canvas):
         if kw:
             super().configure(**kw)
         if redraw:
-            if text_changed:
+            if layout_changed:
                 self._compute_width()
             self._apply_cursor()
             self._draw()
