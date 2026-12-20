@@ -4,6 +4,7 @@ import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+import webbrowser
 from tkinter import messagebox
 
 from .setting import (
@@ -35,6 +36,7 @@ from .widgets import (
     IndeterminateBar,
     NavItem,
     Pill,
+    ProgressBar,
     icon_label,
     icon_photo,
     reset_caches,
@@ -55,6 +57,17 @@ from .version import (
     get_release_time_display,
     get_version_detail_display,
     get_version_display,
+)
+from .updater import (
+    RELEASES_PAGE,
+    apply_update_and_restart,
+    can_self_update,
+    download_update,
+    fetch_latest_release,
+    get_current_version,
+    get_update_file_path,
+    is_newer_version,
+    is_update_ready,
 )
 
 # 定期检测 frpc 进程 / 服务是否仍存活
@@ -112,6 +125,18 @@ class MainWindow:
         self._side_server_text = None
         self._settings_nav_index = None
 
+        # 版本更新状态
+        self._update_state = "idle"  # idle/checking/up_to_date/available/downloading/downloaded/error
+        self._update_message = "尚未检查更新"
+        self._update_info = None
+        self._update_percent = 0
+        self._update_failed_stage = None  # check/download
+        self._update_downloaded_path = None
+        self._update_status_label = None
+        self._update_button = None
+        self._update_progress = None
+        self._update_applying = False
+
         # 初始化菜单
         self.init_menu()
 
@@ -132,6 +157,8 @@ class MainWindow:
         self.root.after(100, lambda: self.detect_existing_frpc_process_async())
         # 每 30 秒监听一次 frpc 进程，存在/退出时刷新 UI
         self.start_process_monitor()
+        # 启动后延迟检查 GitHub 新版本，有新版本自动下载
+        self.root.after(1200, self._auto_check_update)
 
         # 绑定窗口关闭事件，确保进程被清理
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -349,6 +376,9 @@ class MainWindow:
         self._hero_imgs = []
         self._ov_labels = {}
         self.settings_quick_button = None
+        self._update_status_label = None
+        self._update_button = None
+        self._update_progress = None
 
     def show_status_page(self):
         """显示服务总览页面"""
@@ -609,7 +639,7 @@ class MainWindow:
             self._ov_labels[key] = value_label
 
     def _build_version_card(self, parent):
-        card = Card(parent, autosize=True, padding=(18, 16))
+        card = Card(parent, autosize=True, padding=(18, 14))
         card.pack(fill=tk.X)
         body = card.body
 
@@ -637,7 +667,7 @@ class MainWindow:
             anchor="w",
         ).pack(anchor=tk.W, pady=(1, 0))
 
-        tk.Frame(body, bg=COLORS["border"], height=1).pack(fill=tk.X, pady=(14, 12))
+        tk.Frame(body, bg=COLORS["border"], height=1).pack(fill=tk.X, pady=(10, 8))
 
         info = tk.Frame(body, bg=COLORS["surface"])
         info.pack(fill=tk.X)
@@ -659,7 +689,7 @@ class MainWindow:
 
         tk.Label(
             info, text="发布日期", font=FONT_SMALL, bg=COLORS["surface"], fg=COLORS["muted"]
-        ).grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ).grid(row=1, column=0, sticky="w", pady=(6, 0))
         released_at = get_release_time_display()
         tk.Label(
             info,
@@ -668,11 +698,333 @@ class MainWindow:
             bg=COLORS["surface"],
             fg=COLORS["text_secondary"],
             anchor="e",
-        ).grid(row=1, column=1, sticky="e", pady=(8, 0))
+        ).grid(row=1, column=1, sticky="e", pady=(6, 0))
+
+        tk.Frame(body, bg=COLORS["border"], height=1).pack(fill=tk.X, pady=(10, 8))
+
+        self._update_status_label = tk.Label(
+            body,
+            text="",
+            font=FONT_TINY,
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            anchor="w",
+            justify=tk.LEFT,
+            wraplength=330,
+        )
+        self._update_status_label.pack(fill=tk.X)
+
+        self._update_progress = ProgressBar(body, surface=COLORS["surface"], height=6)
+
+        self._update_button = Button(
+            body,
+            text="检查更新",
+            icon="refresh",
+            style="soft",
+            size="md",
+            surface=COLORS["surface"],
+            command=self._on_update_action,
+        )
+        self._update_button.pack(fill=tk.X, pady=(8, 0))
+        self._render_update_ui()
+
+    # ------------------------------------------------------------------
+    # 版本检测与自动更新
+    # ------------------------------------------------------------------
+    def _auto_check_update(self):
+        """启动后静默检查 GitHub 新版本，有更新则自动下载"""
+        if self._update_state in ("checking", "downloading", "downloaded"):
+            return
+        self._check_update(manual=False)
+
+    def _check_update(self, manual=False):
+        """后台检查 GitHub Releases 最新版本"""
+        if self._update_state in ("checking", "downloading"):
+            return
+        self._update_state = "checking"
+        self._update_failed_stage = None
+        self._update_percent = 0
+        self._update_message = "正在检查 GitHub 新版本..."
+        self._render_update_ui()
+        current = get_current_version()
+
+        def worker():
+            release, error = fetch_latest_release()
+            self._call_in_ui(
+                lambda: self._on_update_checked(release, error, current, manual)
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_checked(self, release, error, current, manual=False):
+        """检查更新完成后的 UI 回调"""
+        if error:
+            self._update_state = "error"
+            self._update_failed_stage = "check"
+            self._update_info = None
+            self._update_message = f"检查更新失败：{error}"
+            self._render_update_ui()
+            if manual:
+                self.toast("检查更新失败", "error")
+            return
+
+        latest = str((release or {}).get("version") or "")
+        if not is_newer_version(latest, current):
+            self._update_state = "up_to_date"
+            self._update_failed_stage = None
+            self._update_info = None
+            self._update_message = f"当前已是最新版本（v{current}）"
+            self._render_update_ui()
+            if manual:
+                self.toast("当前已是最新版本", "success")
+            return
+
+        self._update_info = release
+        self._update_failed_stage = None
+        if is_update_ready(release):
+            self._on_update_downloaded(get_update_file_path(latest), None)
+            return
+
+        self._update_state = "available"
+        self._update_message = f"发现新版本 v{latest}，正在自动下载..."
+        self._render_update_ui()
+        self.toast(f"发现新版本 v{latest}，正在后台下载", "info")
+        self._start_update_download()
+
+    def _start_update_download(self):
+        """后台下载新版本安装包"""
+        release = self._update_info
+        if not release or self._update_state == "downloading":
+            return
+        version = str(release.get("version") or "")
+        asset = release.get("asset") or {}
+        if not asset.get("url"):
+            self._update_state = "error"
+            self._update_failed_stage = "download"
+            self._update_message = "该版本未提供 Windows 安装包"
+            self._render_update_ui()
+            return
+
+        self._update_state = "downloading"
+        self._update_percent = 0
+        self._update_message = f"正在下载 v{version} ... 0%"
+        self._render_update_ui()
+        last = {"percent": -1, "time": 0.0}
+
+        def on_progress(downloaded, total):
+            now = time.time()
+            if total > 0:
+                percent = min(100, int(downloaded * 100 / total))
+                if percent == last["percent"]:
+                    return
+                if (
+                    percent < 100
+                    and percent - last["percent"] < 2
+                    and now - last["time"] < 0.25
+                ):
+                    return
+                last["percent"] = percent
+                last["time"] = now
+                mb = downloaded / (1024 * 1024)
+                total_mb = total / (1024 * 1024)
+                message = (
+                    f"正在下载 v{version} ... {percent}%（{mb:.1f}/{total_mb:.1f} MB）"
+                )
+                self._call_in_ui(
+                    lambda p=percent, m=message: self._on_update_progress(p, m)
+                )
+            else:
+                if now - last["time"] < 0.4:
+                    return
+                last["time"] = now
+                mb = downloaded / (1024 * 1024)
+                message = f"正在下载 v{version} ... {mb:.1f} MB"
+                self._call_in_ui(
+                    lambda m=message: self._on_update_progress(None, m)
+                )
+
+        def worker():
+            path, err = download_update(release, progress_callback=on_progress)
+            self._call_in_ui(lambda: self._on_update_downloaded(path, err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_progress(self, percent, message):
+        """下载进度回调（UI 线程）"""
+        if self._update_state != "downloading":
+            return
+        if percent is not None:
+            self._update_percent = percent
+        self._update_message = message
+        label = self._update_status_label
+        if label is not None:
+            try:
+                label.config(text=message)
+            except tk.TclError:
+                pass
+        bar = self._update_progress
+        if bar is not None and percent is not None:
+            try:
+                bar.set(percent)
+            except tk.TclError:
+                pass
+        button = self._update_button
+        if button is not None:
+            try:
+                button.config(
+                    text=f"下载中 {percent}%" if percent is not None else "下载中..."
+                )
+            except tk.TclError:
+                pass
+
+    def _on_update_downloaded(self, path, error):
+        """下载完成后的 UI 回调（UI 线程）"""
+        if error:
+            self._update_state = "error"
+            self._update_failed_stage = "download"
+            self._update_percent = 0
+            self._update_message = f"更新下载失败：{error}"
+            self._render_update_ui()
+            self.toast("新版本下载失败", "error")
+            return
+
+        release = self._update_info or {}
+        version = str(release.get("version") or "")
+        self._update_downloaded_path = path
+        self._update_state = "downloaded"
+        self._update_failed_stage = None
+        self._update_percent = 100
+        if can_self_update():
+            self._update_message = f"新版本 v{version} 已下载完成，点击下方按钮立即更新"
+        else:
+            self._update_message = (
+                f"新版本 v{version} 已下载完成\n（开发模式不支持自动替换，请运行打包后的 exe）"
+            )
+        self._render_update_ui()
+        self.toast(f"新版本 v{version} 已准备就绪", "success")
+
+    def _on_update_action(self):
+        """点击更新卡片按钮"""
+        state = self._update_state
+        if state in ("checking", "downloading"):
+            return
+        if state == "downloaded":
+            if can_self_update():
+                self._prompt_apply_update()
+            else:
+                url = (self._update_info or {}).get("html_url") or RELEASES_PAGE
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass
+            return
+        if state == "available":
+            self._start_update_download()
+            return
+        if (
+            state == "error"
+            and self._update_failed_stage == "download"
+            and self._update_info
+        ):
+            self._start_update_download()
+            return
+        self._check_update(manual=True)
+
+    def _prompt_apply_update(self):
+        """确认并应用已下载的更新包"""
+        if self._update_applying:
+            return
+        path = self._update_downloaded_path
+        release = self._update_info or {}
+        version = str(release.get("version") or "")
+        if not path or not os.path.exists(path):
+            self._update_state = "available"
+            self._render_update_ui()
+            self._start_update_download()
+            return
+
+        prompt = f"新版本 v{version} 已下载完成。\n更新将重启应用"
+        if self.is_service_running():
+            prompt += "并停止当前运行的 FRPC 服务"
+        prompt += "，是否立即更新？"
+        if not messagebox.askyesno("更新应用", prompt):
+            return
+
+        self._update_applying = True
+        ok, error = apply_update_and_restart(path)
+        if not ok:
+            self._update_applying = False
+            self._update_message = f"无法自动更新：{error}"
+            self._render_update_ui()
+            messagebox.showerror("更新失败", error)
+            return
+        self.toast("正在替换程序并重启...", "info")
+        self.root.after(150, self.on_closing)
+
+    def _render_update_ui(self):
+        """根据更新状态刷新版本卡片上的文字、进度条与按钮"""
+        label = getattr(self, "_update_status_label", None)
+        button = getattr(self, "_update_button", None)
+        bar = getattr(self, "_update_progress", None)
+        if label is None or button is None:
+            return
+
+        state = self._update_state
+        message = self._update_message or "尚未检查更新"
+        tone = {
+            "idle": COLORS["muted"],
+            "checking": COLORS["primary"],
+            "up_to_date": COLORS["success"],
+            "available": COLORS["primary"],
+            "downloading": COLORS["primary"],
+            "downloaded": COLORS["success"],
+            "error": COLORS["warning"],
+        }.get(state, COLORS["muted"])
+
+        enabled = True
+        if state == "checking":
+            text, icon = "检查中...", "refresh"
+            enabled = False
+        elif state == "downloading":
+            text, icon = f"下载中 {self._update_percent}%", "download"
+            enabled = False
+        elif state == "up_to_date":
+            text, icon = "重新检查", "refresh"
+        elif state == "available":
+            text, icon = "开始下载", "download"
+        elif state == "downloaded":
+            if can_self_update():
+                text, icon = "立即更新并重启", "zap"
+            else:
+                text, icon = "查看发布页", "globe"
+        elif state == "error":
+            if self._update_failed_stage == "download":
+                text, icon = "重试下载", "download"
+            else:
+                text, icon = "重试检查", "refresh"
+        else:
+            text, icon = "检查更新", "refresh"
+
+        try:
+            label.config(text=message, fg=tone)
+            if state == "downloading":
+                if bar is not None:
+                    if not bar.winfo_manager():
+                        bar.pack(fill=tk.X, pady=(8, 0), before=button)
+                    bar.set(self._update_percent)
+            elif bar is not None and bar.winfo_manager():
+                bar.pack_forget()
+            button.config(
+                text=text,
+                icon=icon,
+                state=tk.NORMAL if enabled else tk.DISABLED,
+            )
+        except tk.TclError:
+            pass
 
     def _build_tips_card(self, parent):
-        card = Card(parent, autosize=True, padding=(18, 14))
-        card.pack(fill=tk.X, pady=(16, 0))
+        card = Card(parent, autosize=True, padding=(18, 12))
+        card.pack(fill=tk.X, pady=(14, 0))
         body = card.body
 
         tk.Label(
@@ -682,7 +1034,7 @@ class MainWindow:
             bg=COLORS["surface"],
             fg=COLORS["text_secondary"],
             anchor="w",
-        ).pack(fill=tk.X, pady=(0, 8))
+        ).pack(fill=tk.X, pady=(0, 6))
 
         tips = [
             ("check", "启动服务后即可管理代理规则"),
@@ -691,7 +1043,7 @@ class MainWindow:
         ]
         for icon, text in tips:
             row = tk.Frame(body, bg=COLORS["surface"])
-            row.pack(fill=tk.X, pady=3)
+            row.pack(fill=tk.X, pady=2)
             icon_label(row, icon, 14, COLORS["success_bright"], bg=COLORS["surface"]).pack(
                 side=tk.LEFT, anchor="n", pady=(2, 0)
             )
@@ -709,8 +1061,8 @@ class MainWindow:
     def _build_actions_card(self, parent):
         # 弹性留白：把快捷操作卡片压到右列底部
         tk.Frame(parent, bg=COLORS["bg"]).pack(fill=tk.BOTH, expand=True)
-        card = Card(parent, autosize=True, padding=(18, 14))
-        card.pack(fill=tk.X, pady=(16, 0))
+        card = Card(parent, autosize=True, padding=(18, 12))
+        card.pack(fill=tk.X, pady=(14, 0))
         body = card.body
 
         tk.Label(
@@ -720,7 +1072,7 @@ class MainWindow:
             bg=COLORS["surface"],
             fg=COLORS["text_secondary"],
             anchor="w",
-        ).pack(fill=tk.X, pady=(0, 8))
+        ).pack(fill=tk.X, pady=(0, 6))
 
         Button(
             body,
@@ -730,7 +1082,7 @@ class MainWindow:
             size="md",
             surface=COLORS["surface"],
             command=self.show_log_page,
-        ).pack(fill=tk.X, pady=(0, 8))
+        ).pack(fill=tk.X, pady=(0, 6))
         self.settings_quick_button = Button(
             body,
             text="打开配置设置",
