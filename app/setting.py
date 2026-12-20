@@ -9,6 +9,14 @@ try:
 except ImportError:
     import tomli as tomllib
 
+from .config_api import (
+    MANAGE_MODE_LOCAL,
+    MANAGE_MODE_REMOTE,
+    fetch_config_content,
+    get_remote_settings,
+    is_remote_mode,
+    test_remote_connection,
+)
 from .downloader import detect_windows_arch, download_frpc, fetch_releases
 from .theme import (
     COLORS,
@@ -19,6 +27,7 @@ from .theme import (
     FONT_SMALL_BOLD,
     FONT_TINY,
     FONT_TINY_BOLD,
+    TONES,
     apply_theme,
 )
 from .widgets import (
@@ -44,6 +53,7 @@ from .util import (
     migrate_legacy_config_files,
     migrate_log_path_in_frpc_toml,
     validate_ip_address,
+    validate_remote_host,
     validate_server_address,
     validate_port,
     center_window,
@@ -51,8 +61,11 @@ from .util import (
 
 
 def check_frpc_config():
-    """检测 configs 目录下是否存在 frpc.toml 文件"""
+    """检测配置是否可用：本机模式需存在 frpc.toml，远程模式需已填写目标地址"""
     migrate_legacy_config_files()
+    if is_remote_mode():
+        remote = get_remote_settings()
+        return bool(remote['host'] and remote['port'])
     return os.path.exists(FRPC_TOML_FILE)
 
 
@@ -152,7 +165,12 @@ def save_all_config_to_json(
     frpc_exe_path=None,
     port_range_min=None,
     port_range_max=None,
-    enable_subdomain=None
+    enable_subdomain=None,
+    manage_mode=None,
+    remote_host=None,
+    remote_port=None,
+    remote_user=None,
+    remote_password=None,
 ):
     """保存所有配置到 frpc_config.json"""
     config_file = FRPC_CONFIG_JSON
@@ -190,7 +208,17 @@ def save_all_config_to_json(
         config['port_range_max'] = port_range_max
     if enable_subdomain is not None:
         config['enable_subdomain'] = enable_subdomain
-    
+    if manage_mode is not None:
+        config['manage_mode'] = MANAGE_MODE_REMOTE if manage_mode == MANAGE_MODE_REMOTE else MANAGE_MODE_LOCAL
+    if remote_host is not None:
+        config['remote_host'] = remote_host
+    if remote_port is not None:
+        config['remote_port'] = remote_port
+    if remote_user is not None:
+        config['remote_user'] = remote_user
+    if remote_password is not None:
+        config['remote_password'] = remote_password
+
     with open(config_file, 'w', encoding='utf-8') as f:
         json.dump(config, f, ensure_ascii=False, indent=2)
 
@@ -219,20 +247,29 @@ def get_web_auth():
 
 
 def _normalize_proxy(raw_proxy):
-    """将 TOML 解析出的代理条目转换为应用内部格式"""
-    proxy = {}
-    for key in ('name', 'type', 'localIP', 'subdomain'):
-        if key in raw_proxy:
-            proxy[key] = raw_proxy[key]
+    """将 TOML 解析出的代理条目转换为应用内部格式（保留未知字段以便远程写回）"""
+    if not isinstance(raw_proxy, dict):
+        return None
+
+    proxy = {str(k): v for k, v in raw_proxy.items()}
     # 缺省视为启用，保证旧配置也能正确显示开关状态
-    proxy['enabled'] = bool(raw_proxy['enabled']) if 'enabled' in raw_proxy else True
+    proxy['enabled'] = bool(raw_proxy.get('enabled', True))
     if 'localPort' in raw_proxy:
-        proxy['localPort'] = int(raw_proxy['localPort'])
+        try:
+            proxy['localPort'] = int(raw_proxy['localPort'])
+        except (TypeError, ValueError):
+            pass
     if 'remotePort' in raw_proxy:
-        proxy['remotePort'] = int(raw_proxy['remotePort'])
+        try:
+            proxy['remotePort'] = int(raw_proxy['remotePort'])
+        except (TypeError, ValueError):
+            pass
     if 'customDomains' in raw_proxy:
         domains = raw_proxy['customDomains']
-        proxy['customDomains'] = list(domains) if isinstance(domains, list) else [domains]
+        if isinstance(domains, (list, tuple)):
+            proxy['customDomains'] = list(domains)
+        else:
+            proxy['customDomains'] = [domains]
     annotations = raw_proxy.get('annotations')
     if isinstance(annotations, dict) and annotations:
         proxy['annotations'] = {str(k): str(v) for k, v in annotations.items()}
@@ -241,56 +278,83 @@ def _normalize_proxy(raw_proxy):
     return None
 
 
-def load_frpc_toml():
-    """加载并解析 frpc.toml 配置文件"""
+def _build_config_dict(data):
+    """将 tomllib 解析出的字典转换为应用内部配置结构"""
+    if not isinstance(data, dict):
+        return None
+
+    config = {}
+    if data.get('serverAddr') is not None:
+        config['server_addr'] = str(data['serverAddr'])
+    if data.get('serverPort') is not None:
+        config['server_port'] = str(data['serverPort'])
+
+    auth = data.get('auth')
+    if isinstance(auth, dict) and auth.get('token'):
+        config['token'] = auth['token']
+
+    web_server = data.get('webServer')
+    if isinstance(web_server, dict):
+        if web_server.get('addr') is not None:
+            config['web_addr'] = str(web_server['addr'])
+        if web_server.get('port') is not None:
+            config['web_port'] = str(web_server['port'])
+        if web_server.get('user'):
+            config['web_user'] = web_server['user']
+        if web_server.get('password'):
+            config['web_password'] = web_server['password']
+
+    log_config = data.get('log')
+    if isinstance(log_config, dict):
+        if log_config.get('to'):
+            config['log_to'] = log_config['to']
+        if log_config.get('level'):
+            config['log_level'] = log_config['level']
+
+    proxies = []
+    for raw_proxy in data.get('proxies', []) or []:
+        proxy = _normalize_proxy(raw_proxy)
+        if proxy:
+            proxies.append(proxy)
+
+    if proxies:
+        config['proxies'] = proxies
+
+    return config
+
+
+def parse_frpc_toml_content(content):
+    """解析 TOML 文本为应用内部配置结构，失败返回 None"""
+    if not content:
+        return None
+    try:
+        data = tomllib.loads(content)
+    except Exception:
+        return None
+    return _build_config_dict(data)
+
+
+def load_local_frpc_toml():
+    """仅加载本地 configs/frpc.toml（不访问远程管理接口）"""
     if not os.path.exists(FRPC_TOML_FILE):
         return None
 
     try:
         with open(FRPC_TOML_FILE, 'rb') as f:
             data = tomllib.load(f)
-
-        config = {}
-        if data.get('serverAddr') is not None:
-            config['server_addr'] = str(data['serverAddr'])
-        if data.get('serverPort') is not None:
-            config['server_port'] = str(data['serverPort'])
-
-        auth = data.get('auth')
-        if isinstance(auth, dict) and auth.get('token'):
-            config['token'] = auth['token']
-
-        web_server = data.get('webServer')
-        if isinstance(web_server, dict):
-            if web_server.get('addr') is not None:
-                config['web_addr'] = str(web_server['addr'])
-            if web_server.get('port') is not None:
-                config['web_port'] = str(web_server['port'])
-            if web_server.get('user'):
-                config['web_user'] = web_server['user']
-            if web_server.get('password'):
-                config['web_password'] = web_server['password']
-
-        log_config = data.get('log')
-        if isinstance(log_config, dict):
-            if log_config.get('to'):
-                config['log_to'] = log_config['to']
-            if log_config.get('level'):
-                config['log_level'] = log_config['level']
-
-        proxies = []
-        for raw_proxy in data.get('proxies', []):
-            if isinstance(raw_proxy, dict):
-                proxy = _normalize_proxy(raw_proxy)
-                if proxy:
-                    proxies.append(proxy)
-
-        if proxies:
-            config['proxies'] = proxies
-
-        return config
     except Exception:
         return None
+    return _build_config_dict(data)
+
+
+def load_frpc_toml():
+    """加载并解析 frpc.toml：本机模式读取本地文件，远程模式从管理接口读取"""
+    if is_remote_mode():
+        content, _error = fetch_config_content()
+        if not content:
+            return None
+        return parse_frpc_toml_content(content)
+    return load_local_frpc_toml()
 
 
 def generate_frpc_toml(server_addr, server_port, token=None, web_addr="127.0.0.1", web_port=7400, log_level="info", web_user=None, web_password=None):
@@ -430,7 +494,27 @@ def show_settings_window(parent=None, on_saved=None, toast_callback=None):
     bg = COLORS["bg"]
 
     config_saved = [False]
-    existing_config = load_frpc_toml()
+    # 设置窗口只需要本地配置作为默认值，避免远程模式打开窗口时阻塞在网络请求上
+    existing_config = load_local_frpc_toml()
+    remote_init = get_remote_settings()
+    initial_remote_mode = is_remote_mode()
+
+    def ui_call(fn):
+        """从后台线程投递 UI 回调；窗口已关闭时忽略"""
+        def runner():
+            try:
+                if parent is not None:
+                    if parent.winfo_exists() and root.winfo_exists():
+                        fn()
+                elif root.winfo_exists():
+                    fn()
+            except tk.TclError:
+                pass
+        try:
+            root.after(0, runner)
+        except Exception:
+            # 窗口已关闭或事件循环已退出时忽略后台线程回调
+            pass
 
     outer = tk.Frame(root, bg=bg)
     outer.pack(fill=tk.BOTH, expand=True)
@@ -455,7 +539,7 @@ def show_settings_window(parent=None, on_saved=None, toast_callback=None):
     ).pack(anchor=tk.W)
     tk.Label(
         title_box,
-        text="配置 FRPC 服务器连接与客户端程序",
+        text="配置本机运行环境，或连接局域网内其他设备的 FRPC 管理面板",
         font=FONT_SMALL,
         bg=bg,
         fg=COLORS["muted"],
@@ -478,11 +562,11 @@ def show_settings_window(parent=None, on_saved=None, toast_callback=None):
     tabs_row.pack(fill=tk.X, padx=28, pady=(14, 0))
     tab_control = Segmented(
         tabs_row,
-        ["服务器", "客户端"],
+        ["连接方式", "服务器", "客户端"],
         index=0,
         surface=bg,
         height=36,
-        min_item=110,
+        min_item=104,
         command=lambda idx: switch_tab(idx),
     )
     tab_control.pack(side=tk.LEFT)
@@ -492,7 +576,7 @@ def show_settings_window(parent=None, on_saved=None, toast_callback=None):
     footer.pack(side=tk.BOTTOM, fill=tk.X, padx=28, pady=(10, 16))
     tk.Label(
         footer,
-        text="配置将写入 configs/frpc.toml 与 configs/frpc_config.json",
+        text="配置将写入 configs/frpc_config.json（本机模式同时写入 configs/frpc.toml）",
         font=FONT_TINY,
         bg=bg,
         fg=COLORS["muted"],
@@ -501,8 +585,275 @@ def show_settings_window(parent=None, on_saved=None, toast_callback=None):
     container = tk.Frame(outer, bg=bg)
     container.pack(fill=tk.BOTH, expand=True, padx=28, pady=(14, 0))
 
+    conn_tab = tk.Frame(container, bg=bg)
     server_tab = tk.Frame(container, bg=bg)
     client_tab = tk.Frame(container, bg=bg)
+
+    # ================= 连接方式页 =================
+    conn_tab.grid_columnconfigure(0, weight=1)
+
+    # --- 卡片 1：运行模式 ---
+    mode_card = Card(conn_tab, padding=(18, 14), autosize=True)
+    mode_card.pack(fill=tk.X)
+    mode_body = mode_card.body
+    _add_section_title(
+        mode_body,
+        "运行模式",
+        hint="两种模式互不影响：本机运行沿用原有配置，局域网管理可随时切换",
+    )
+
+    mode_row = tk.Frame(mode_body, bg=surface)
+    mode_row.pack(fill=tk.X, pady=(12, 0))
+    mode_control = Segmented(
+        mode_row,
+        ["本机运行", "局域网管理"],
+        index=1 if initial_remote_mode else 0,
+        surface=surface,
+        height=36,
+        min_item=132,
+        command=lambda _idx: apply_mode_view(),
+    )
+    mode_control.pack(side=tk.LEFT)
+
+    mode_desc_var = tk.StringVar(value="")
+    tk.Label(
+        mode_row,
+        textvariable=mode_desc_var,
+        font=FONT_TINY,
+        bg=surface,
+        fg=COLORS["muted"],
+        anchor="w",
+        justify=tk.LEFT,
+        wraplength=430,
+    ).pack(side=tk.LEFT, padx=(16, 0), fill=tk.X, expand=True)
+
+    # --- 卡片 2：模式对应的详细配置 ---
+    mode_panel_card = Card(conn_tab, padding=(18, 14), autosize=True)
+    mode_panel_card.pack(fill=tk.X, pady=(12, 0))
+    panel_body = mode_panel_card.body
+
+    # 本机运行面板
+    local_panel = tk.Frame(panel_body, bg=surface)
+    _add_section_title(
+        local_panel,
+        "本机运行",
+        hint="由本机 frpc.exe 发起内网穿透，并在本机提供管理面板",
+    )
+    local_notes = (
+        "启动服务时会调用本机 frpc.exe 并加载 configs/frpc.toml。",
+        "要让内网其他设备连接管理本机：把「服务器 → 管理面板」的监听地址改为 0.0.0.0（或本机内网 IP），按需设置访问用户名与密码，并在防火墙放行该端口。",
+    )
+    for note in local_notes:
+        row = tk.Frame(local_panel, bg=surface)
+        row.pack(fill=tk.X, pady=(8, 0))
+        icon_label(row, "check", 14, COLORS["success_bright"], bg=surface).pack(side=tk.LEFT, anchor="n", pady=(2, 0))
+        tk.Label(
+            row,
+            text=note,
+            font=FONT_SMALL,
+            bg=surface,
+            fg=COLORS["text_secondary"],
+            justify=tk.LEFT,
+            anchor="w",
+            wraplength=680,
+        ).pack(side=tk.LEFT, padx=(7, 0), fill=tk.X)
+
+    local_actions = tk.Frame(local_panel, bg=surface)
+    local_actions.pack(fill=tk.X, pady=(12, 0))
+
+    def listen_all_interfaces():
+        """把管理面板监听地址设为 0.0.0.0 并跳到服务器页"""
+        web_ip_entry.set("0.0.0.0")
+        tab_control.set(1)
+        switch_tab(1)
+        messagebox.showinfo(
+            "提示",
+            "已将管理面板监听地址设为 0.0.0.0，请确认端口与访问凭证后点击「保存」。",
+            parent=root,
+        )
+
+    def goto_web_panel():
+        tab_control.set(1)
+        switch_tab(1)
+
+    Button(
+        local_actions,
+        text="监听地址设为 0.0.0.0（允许内网连接）",
+        icon="globe",
+        style="soft",
+        size="md",
+        surface=surface,
+        command=listen_all_interfaces,
+    ).pack(side=tk.LEFT)
+    Button(
+        local_actions,
+        text="配置管理面板",
+        icon="sliders",
+        style="secondary",
+        size="md",
+        surface=surface,
+        command=goto_web_panel,
+    ).pack(side=tk.LEFT, padx=(8, 0))
+
+    # 局域网管理面板
+    remote_panel = tk.Frame(panel_body, bg=surface)
+    _add_section_title(
+        remote_panel,
+        "局域网管理",
+        hint="连接到内网其他设备上运行的 frpc 管理面板（webServer），远程查看状态并管理代理规则",
+    )
+
+    remote_row = tk.Frame(remote_panel, bg=surface)
+    remote_row.pack(fill=tk.X, pady=(10, 0))
+    remote_row.grid_columnconfigure(0, weight=1)
+    remote_row.grid_columnconfigure(1, weight=0, minsize=150)
+
+    r_host_col = tk.Frame(remote_row, bg=surface)
+    r_host_col.grid(row=0, column=0, sticky="ew", padx=(0, 12))
+    _add_field_label(r_host_col, "目标地址（IP 或主机名）").pack(anchor=tk.W, pady=(0, 5))
+    remote_host_entry = RoundedEntry(
+        r_host_col,
+        width=360,
+        surface=surface,
+        placeholder="例如 192.168.1.100",
+    )
+    remote_host_entry.pack(fill=tk.X)
+    if remote_init['host']:
+        remote_host_entry.set(remote_init['host'])
+
+    r_port_col = tk.Frame(remote_row, bg=surface)
+    r_port_col.grid(row=0, column=1, sticky="ew")
+    _add_field_label(r_port_col, "管理端口").pack(anchor=tk.W, pady=(0, 5))
+    remote_port_entry = RoundedEntry(r_port_col, width=140, surface=surface, placeholder="7400")
+    remote_port_entry.pack(fill=tk.X)
+    remote_port_entry.set(str(remote_init['port']))
+
+    remote_auth_row = tk.Frame(remote_panel, bg=surface)
+    remote_auth_row.pack(fill=tk.X, pady=(10, 0))
+    remote_auth_row.grid_columnconfigure(0, weight=1, uniform="rauth")
+    remote_auth_row.grid_columnconfigure(1, weight=1, uniform="rauth")
+
+    r_user_col = tk.Frame(remote_auth_row, bg=surface)
+    r_user_col.grid(row=0, column=0, sticky="ew", padx=(0, 7))
+    _add_field_label(r_user_col, "访问用户名（可选）").pack(anchor=tk.W, pady=(0, 5))
+    remote_user_entry = RoundedEntry(r_user_col, width=240, surface=surface, placeholder="未启用认证可留空")
+    remote_user_entry.pack(fill=tk.X)
+    if remote_init['user']:
+        remote_user_entry.set(remote_init['user'])
+
+    r_pass_col = tk.Frame(remote_auth_row, bg=surface)
+    r_pass_col.grid(row=0, column=1, sticky="ew", padx=(7, 0))
+    _add_field_label(r_pass_col, "访问密码（可选）").pack(anchor=tk.W, pady=(0, 5))
+    remote_password_entry = RoundedEntry(r_pass_col, width=240, surface=surface, password=True)
+    remote_password_entry.pack(fill=tk.X)
+    if remote_init['password']:
+        remote_password_entry.set(remote_init['password'])
+
+    remote_test_row = tk.Frame(remote_panel, bg=surface)
+    remote_test_row.pack(fill=tk.X, pady=(12, 0))
+    test_btn = Button(
+        remote_test_row,
+        text="测试连接",
+        icon="zap",
+        style="soft",
+        size="md",
+        surface=surface,
+        command=None,
+    )
+    test_btn.pack(side=tk.LEFT)
+
+    remote_test_var = tk.StringVar(value="尚未测试连接")
+    remote_test_label = tk.Label(
+        remote_test_row,
+        textvariable=remote_test_var,
+        font=FONT_TINY,
+        bg=surface,
+        fg=COLORS["muted"],
+        anchor="w",
+        justify=tk.LEFT,
+        wraplength=560,
+    )
+    remote_test_label.pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
+
+    def set_remote_test_status(text, tone="muted"):
+        remote_test_var.set(text)
+        try:
+            remote_test_label.config(fg=TONES.get(tone, TONES["muted"])["fg"])
+        except tk.TclError:
+            pass
+
+    def start_remote_test():
+        host = remote_host_entry.get().strip()
+        port_text = remote_port_entry.get().strip()
+        user = remote_user_entry.get().strip()
+        password = remote_password_entry.get().strip()
+
+        if not host:
+            set_remote_test_status("请输入目标地址", "danger")
+            return
+        if not validate_remote_host(host):
+            set_remote_test_status("目标地址格式不正确，请输入有效的 IP 或主机名", "danger")
+            return
+        if not port_text:
+            set_remote_test_status("请输入管理端口", "danger")
+            return
+        is_valid, port_int = validate_port(port_text, 1, 65535)
+        if not is_valid:
+            set_remote_test_status("管理端口必须在 1-65535 之间", "danger")
+            return
+        if bool(user) != bool(password):
+            set_remote_test_status("用户名与密码需要同时填写，或同时留空", "danger")
+            return
+
+        test_btn.config(state=tk.DISABLED)
+        set_remote_test_status(f"正在连接 {host}:{port_int} ...", "primary")
+
+        def worker():
+            result = test_remote_connection(host, port_int, user, password)
+
+            def done():
+                test_btn.config(state=tk.NORMAL)
+                set_remote_test_status(
+                    result.get("message", "未知结果"),
+                    "success" if result.get("ok") else "danger",
+                )
+
+            ui_call(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    test_btn.configure(command=start_remote_test)
+
+    remote_hint_row = tk.Frame(remote_panel, bg=surface)
+    remote_hint_row.pack(fill=tk.X, pady=(12, 0))
+    icon_label(remote_hint_row, "info", 14, COLORS["primary"], bg=surface).pack(side=tk.LEFT, anchor="n", pady=(1, 0))
+    tk.Label(
+        remote_hint_row,
+        text=(
+            "目标设备的 frpc.toml 需启用管理面板并允许内网访问，例如：\n"
+            "webServer.addr = \"0.0.0.0\"    webServer.port = 7400\n"
+            "webServer.user = \"admin\"       webServer.password = \"******\"（可选，同时填写才生效）"
+        ),
+        font=FONT_TINY,
+        bg=surface,
+        fg=COLORS["muted"],
+        justify=tk.LEFT,
+        anchor="w",
+    ).pack(side=tk.LEFT, padx=(7, 0), fill=tk.X)
+
+    def apply_mode_view():
+        """根据当前模式切换提示与面板"""
+        is_remote = mode_control.get() == 1
+        if is_remote:
+            mode_desc_var.set("连接内网中其他设备上运行的 frpc 管理面板，远程查看状态并管理代理，无需本机 frpc.exe。")
+            local_panel.pack_forget()
+            remote_panel.pack(fill=tk.X)
+        else:
+            mode_desc_var.set("在本机下载或选择 frpc.exe 并启动内网穿透服务，使用本机配置（原有模式）。")
+            remote_panel.pack_forget()
+            local_panel.pack(fill=tk.X)
+
+    apply_mode_view()
 
     # ================= 服务器页 =================
     server_tab.grid_columnconfigure(0, weight=1, uniform="srvcol")
@@ -583,7 +934,7 @@ def show_settings_window(parent=None, on_saved=None, toast_callback=None):
     c2 = Card(right_col, padding=(18, 14), autosize=True)
     c2.pack(fill=tk.X)
     b2 = c2.body
-    _add_section_title(b2, "管理面板", hint="frpc 本地 Web 服务，用于状态查询与配置热重载（认证可选）")
+    _add_section_title(b2, "管理面板", hint="frpc 本地 Web 服务，可被其他客户端远程管理（认证可选）")
 
     web_ip_wrap = tk.Frame(b2, bg=surface)
     web_ip_wrap.pack(fill=tk.X, pady=(8, 0))
@@ -770,22 +1121,6 @@ def show_settings_window(parent=None, on_saved=None, toast_callback=None):
     def set_status(text):
         status_var.set(text)
 
-    def ui_call(fn):
-        def runner():
-            try:
-                if parent is not None:
-                    if parent.winfo_exists():
-                        fn()
-                elif root.winfo_exists():
-                    fn()
-            except tk.TclError:
-                pass
-        try:
-            cb1.after(0, runner)
-        except Exception:
-            # 窗口已关闭或事件循环已退出时忽略后台线程回调
-            pass
-
     refresh_btn = None
     download_btn = None
 
@@ -926,9 +1261,12 @@ def show_settings_window(parent=None, on_saved=None, toast_callback=None):
         ).pack(side=tk.LEFT, padx=(7, 0), fill=tk.X)
 
     def switch_tab(index):
+        conn_tab.pack_forget()
         server_tab.pack_forget()
         client_tab.pack_forget()
         if index == 0:
+            conn_tab.pack(fill=tk.BOTH, expand=True)
+        elif index == 1:
             server_tab.pack(fill=tk.BOTH, expand=True)
         else:
             client_tab.pack(fill=tk.BOTH, expand=True)
@@ -936,105 +1274,159 @@ def show_settings_window(parent=None, on_saved=None, toast_callback=None):
     switch_tab(0)
 
     # ================= 保存逻辑 =================
+    def _error_and_switch(message, tab_index):
+        messagebox.showerror("错误", message, parent=root)
+        tab_control.set(tab_index)
+        switch_tab(tab_index)
+
     def save_config():
-        """保存配置"""
-        server_ip = server_ip_entry.get().strip()
-        server_port = server_port_entry.get().strip()
-        token = token_entry.get().strip()
-        web_ip = web_ip_entry.get().strip()
-        web_port = web_port_entry.get().strip()
-        web_username = web_username_entry.get().strip()
-        web_password = web_password_entry.get().strip()
+        """保存配置：按当前运行模式分别校验与写入"""
+        is_remote = mode_control.get() == 1
+        mode = MANAGE_MODE_REMOTE if is_remote else MANAGE_MODE_LOCAL
+
+        remote_host = remote_host_entry.get().strip()
+        remote_port_text = remote_port_entry.get().strip()
+        remote_user = remote_user_entry.get().strip()
+        remote_password = remote_password_entry.get().strip()
+
         min_port_str = min_port_entry.get().strip()
         max_port_str = max_port_entry.get().strip()
 
-        if not server_ip:
-            messagebox.showerror("错误", "请输入服务器地址", parent=root)
-            tab_control.set(0)
-            switch_tab(0)
-            return
-        if not validate_server_address(server_ip):
-            messagebox.showerror("错误", "服务器地址格式不正确，请输入有效的 IP 地址或域名", parent=root)
-            tab_control.set(0)
-            switch_tab(0)
-            return
-        if not server_port:
-            messagebox.showerror("错误", "请输入服务器端口", parent=root)
-            return
-        is_valid, server_port_int = validate_port(server_port, 1, 65535)
-        if not is_valid:
-            messagebox.showerror("错误", "服务器端口必须在 1-65535 之间", parent=root)
-            return
         if not min_port_str or not max_port_str:
-            messagebox.showerror("错误", "请输入端口范围（最小端口和最大端口）", parent=root)
+            _error_and_switch("请输入端口范围（最小端口和最大端口）", 1)
             return
         is_valid_min, min_port_int = validate_port(min_port_str, 1, 65535)
         if not is_valid_min:
-            messagebox.showerror("错误", "最小端口必须在 1-65535 之间", parent=root)
+            _error_and_switch("最小端口必须在 1-65535 之间", 1)
             return
         is_valid_max, max_port_int = validate_port(max_port_str, 1, 65535)
         if not is_valid_max:
-            messagebox.showerror("错误", "最大端口必须在 1-65535 之间", parent=root)
+            _error_and_switch("最大端口必须在 1-65535 之间", 1)
             return
         if min_port_int > max_port_int:
-            messagebox.showerror("错误", "最小端口不能大于最大端口", parent=root)
-            return
-
-        if not web_ip:
-            web_ip = "127.0.0.1"
-        if not validate_ip_address(web_ip):
-            messagebox.showerror("错误", "Web 服务 IP 格式不正确，请输入有效的 IPv4 地址", parent=root)
-            return
-        if not web_port:
-            web_port = "7400"
-        is_valid, web_port_int = validate_port(web_port, 1, 65535)
-        if not is_valid:
-            messagebox.showerror("错误", "Web 服务端口必须在 1-65535 之间", parent=root)
-            return
-        if web_username and not web_password:
-            messagebox.showerror("错误", "如果填写了管理面板用户名，则必须填写密码", parent=root)
-            return
-        if web_password and not web_username:
-            messagebox.showerror("错误", "如果填写了管理面板密码，则必须填写用户名", parent=root)
+            _error_and_switch("最小端口不能大于最大端口", 1)
             return
 
         frpc_exe_path = frpc_path_entry.get().strip()
-        log_level = log_level_combo.get().strip()
-        if not log_level:
-            log_level = "info"
 
         try:
-            generate_frpc_toml(
-                server_ip,
-                server_port_int,
-                token if token else None,
-                web_ip,
-                web_port_int,
-                log_level,
-                web_username if web_username else None,
-                web_password if web_password else None,
-            )
-            save_all_config_to_json(
-                server_addr=server_ip,
-                server_port=server_port_int,
-                token=token if token else '',
-                web_addr=web_ip,
-                web_port=web_port_int,
-                web_username=web_username if web_username else '',
-                web_password=web_password if web_password else '',
-                log_level=log_level,
-                frpc_exe_path=frpc_exe_path if frpc_exe_path else '',
-                port_range_min=min_port_int,
-                port_range_max=max_port_int,
-                enable_subdomain=enable_subdomain_var.get(),
-            )
+            if is_remote:
+                # ---------- 局域网管理：只校验远程目标，不改动本地 frpc.toml ----------
+                if not remote_host:
+                    _error_and_switch("请输入远程目标地址（IP 或主机名）", 0)
+                    return
+                if not validate_remote_host(remote_host):
+                    _error_and_switch("目标地址格式不正确，请输入有效的 IP 地址或主机名", 0)
+                    return
+                if not remote_port_text:
+                    _error_and_switch("请输入远程管理端口", 0)
+                    return
+                is_valid, remote_port_int = validate_port(remote_port_text, 1, 65535)
+                if not is_valid:
+                    _error_and_switch("管理端口必须在 1-65535 之间", 0)
+                    return
+                if bool(remote_user) != bool(remote_password):
+                    _error_and_switch("访问用户名与密码需要同时填写，或同时留空", 0)
+                    return
+
+                save_all_config_to_json(
+                    frpc_exe_path=frpc_exe_path,
+                    port_range_min=min_port_int,
+                    port_range_max=max_port_int,
+                    enable_subdomain=enable_subdomain_var.get(),
+                    manage_mode=MANAGE_MODE_REMOTE,
+                    remote_host=remote_host,
+                    remote_port=remote_port_int,
+                    remote_user=remote_user,
+                    remote_password=remote_password,
+                )
+                success_message = f"已保存局域网管理配置：{remote_host}:{remote_port_int}"
+            else:
+                # ---------- 本机运行：保持原有服务器 / 管理面板校验 ----------
+                server_ip = server_ip_entry.get().strip()
+                server_port = server_port_entry.get().strip()
+                token = token_entry.get().strip()
+                web_ip = web_ip_entry.get().strip()
+                web_port = web_port_entry.get().strip()
+                web_username = web_username_entry.get().strip()
+                web_password = web_password_entry.get().strip()
+
+                if not server_ip:
+                    _error_and_switch("请输入服务器地址", 1)
+                    return
+                if not validate_server_address(server_ip):
+                    _error_and_switch("服务器地址格式不正确，请输入有效的 IP 地址或域名", 1)
+                    return
+                if not server_port:
+                    _error_and_switch("请输入服务器端口", 1)
+                    return
+                is_valid, server_port_int = validate_port(server_port, 1, 65535)
+                if not is_valid:
+                    _error_and_switch("服务器端口必须在 1-65535 之间", 1)
+                    return
+
+                if not web_ip:
+                    web_ip = "127.0.0.1"
+                if not validate_ip_address(web_ip):
+                    _error_and_switch("Web 服务 IP 格式不正确，请输入有效的 IPv4 地址", 1)
+                    return
+                if not web_port:
+                    web_port = "7400"
+                is_valid, web_port_int = validate_port(web_port, 1, 65535)
+                if not is_valid:
+                    _error_and_switch("Web 服务端口必须在 1-65535 之间", 1)
+                    return
+                if web_username and not web_password:
+                    _error_and_switch("如果填写了管理面板用户名，则必须填写密码", 1)
+                    return
+                if web_password and not web_username:
+                    _error_and_switch("如果填写了管理面板密码，则必须填写用户名", 1)
+                    return
+
+                log_level = log_level_combo.get().strip()
+                if not log_level:
+                    log_level = "info"
+
+                # 本地保存时一并保留已填写的远程目标，便于之后切换
+                try:
+                    saved_remote_port = int(remote_port_text) if remote_port_text else remote_init['port']
+                except (TypeError, ValueError):
+                    saved_remote_port = remote_init['port']
+
+                generate_frpc_toml(
+                    server_ip,
+                    server_port_int,
+                    token if token else None,
+                    web_ip,
+                    web_port_int,
+                    log_level,
+                    web_username if web_username else None,
+                    web_password if web_password else None,
+                )
+                save_all_config_to_json(
+                    server_addr=server_ip,
+                    server_port=server_port_int,
+                    token=token if token else '',
+                    web_addr=web_ip,
+                    web_port=web_port_int,
+                    web_username=web_username if web_username else '',
+                    web_password=web_password if web_password else '',
+                    log_level=log_level,
+                    frpc_exe_path=frpc_exe_path,
+                    port_range_min=min_port_int,
+                    port_range_max=max_port_int,
+                    enable_subdomain=enable_subdomain_var.get(),
+                    manage_mode=MANAGE_MODE_LOCAL,
+                    remote_host=remote_host,
+                    remote_port=saved_remote_port,
+                    remote_user=remote_user,
+                    remote_password=remote_password,
+                )
+                success_message = f"配置文件已{'更新' if existing_config else '生成'}：{FRPC_TOML_DISPLAY}"
+
             config_saved[0] = True
             if standalone:
-                messagebox.showinfo(
-                    "成功",
-                    f"配置文件已{'更新' if existing_config else '生成'}：{FRPC_TOML_DISPLAY}",
-                    parent=root,
-                )
+                messagebox.showinfo("成功", success_message, parent=root)
             try:
                 root.grab_release()
             except Exception:

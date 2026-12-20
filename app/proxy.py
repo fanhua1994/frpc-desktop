@@ -9,7 +9,13 @@ from .setting import (
     get_web_auth_from_json,
     get_config_from_json,
 )
-from .config_api import get_proxy_status, write_config_file, read_frpc_toml_content
+from .config_api import (
+    get_proxy_status,
+    is_remote_mode,
+    read_frpc_toml_content,
+    update_remote_config_with_proxies,
+    write_config_file,
+)
 from .theme import (
     COLORS,
     TONES,
@@ -745,7 +751,7 @@ class ProxyManager:
         config = load_frpc_toml()
         if not config or not config.get('proxies'):
             self.refresh_proxy_list(force=True)
-            messagebox.showerror("错误", "无法读取配置文件")
+            messagebox.showerror("错误", self._config_error_text())
             return
         target = None
         for proxy in config['proxies']:
@@ -763,10 +769,11 @@ class ProxyManager:
             result = self._write_config_with_proxies(config)
             self.refresh_proxy_list(force=True)
             if 'error' in result:
-                messagebox.showerror(
-                    "错误",
-                    f"本地配置已{action}，但同步到服务失败: {result['error']}\n请检查服务后点击刷新或再次切换。",
-                )
+                if is_remote_mode():
+                    error_msg = f"远程配置{action}失败: {result['error']}"
+                else:
+                    error_msg = f"本地配置已{action}，但同步到服务失败: {result['error']}\n请检查服务后点击刷新或再次切换。"
+                messagebox.showerror("错误", error_msg)
             elif 'reload_error' in result:
                 error_msg = f"代理已{action}，但重载失败:\n{result['reload_error']}"
                 if result.get('reload_response'):
@@ -789,8 +796,18 @@ class ProxyManager:
         item = self._row_data.get(proxy_name) or {}
         self._apply_toggle(proxy_name, not bool(item.get("enabled", True)))
 
+    def _config_error_text(self):
+        """读取配置失败时的提示文案（按管理方式区分）"""
+        if is_remote_mode():
+            return "无法读取远程配置，请检查与远程实例的连接"
+        return "无法读取配置文件"
+
     def _write_config_with_proxies(self, config):
-        """根据当前配置重写 frpc.toml 并通过 API 重载"""
+        """将代理配置写回当前管理目标并触发热重载"""
+        if is_remote_mode():
+            # 远程模式：读取远端完整配置，仅替换 proxies 后写回并重载
+            return update_remote_config_with_proxies(config.get('proxies', []))
+
         web_username, web_password = get_web_auth_from_json()
         if not web_username or not web_password:
             web_user_from_toml = config.get('web_user', '')
@@ -934,7 +951,7 @@ class ProxyManager:
 
         config = load_frpc_toml()
         if not config:
-            messagebox.showerror("错误", "无法读取配置文件")
+            messagebox.showerror("错误", self._config_error_text())
             return
 
         proxy_data = None
@@ -954,12 +971,13 @@ class ProxyManager:
             messagebox.showwarning("提示", "请先选择要删除的代理")
             return
 
-        if not messagebox.askyesno("确认删除", f"确定要删除代理 '{proxy_name}' 吗？\n删除后配置将立即从 frpc.toml 中移除。"):
+        remove_from = "远程配置" if is_remote_mode() else "frpc.toml"
+        if not messagebox.askyesno("确认删除", f"确定要删除代理 '{proxy_name}' 吗？\n删除后配置将立即从{remove_from} 中移除。"):
             return
 
         config = load_frpc_toml()
         if not config:
-            messagebox.showerror("错误", "无法读取配置文件")
+            messagebox.showerror("错误", self._config_error_text())
             return
         if not config.get('proxies'):
             messagebox.showwarning("提示", "没有可删除的代理")
@@ -1255,7 +1273,7 @@ class ProxyManager:
         footer.pack(fill=tk.X, pady=(16, 0))
         tk.Label(
             footer,
-            text="保存后将自动写入 frpc.toml 并热重载",
+            text="保存后将写入远程配置并热重载" if is_remote_mode() else "保存后将自动写入 frpc.toml 并热重载",
             font=FONT_TINY,
             bg=COLORS["bg"],
             fg=COLORS["muted"],
@@ -1298,6 +1316,16 @@ class ProxyManager:
                 'localIP': local_ip,
                 'localPort': local_port_int,
             }
+            # 编辑时沿用原有代理的额外字段（如 stcp/xtcp 的 secretKey 等），
+            # 再按当前表单覆盖/清理受管字段，避免远程管理写回时丢失未知配置
+            if is_edit:
+                merged_proxy = dict(proxy_data)
+                if merged_proxy.get('annotations'):
+                    new_proxy['annotations'] = merged_proxy.pop('annotations')
+                merged_proxy.update(new_proxy)
+                for stale_key in ('remotePort', 'subdomain', 'customDomains'):
+                    merged_proxy.pop(stale_key, None)
+                new_proxy = merged_proxy
 
             if ptype in ['tcp', 'udp']:
                 remote_entry = dyn_entries.get('remote_port')
@@ -1346,7 +1374,7 @@ class ProxyManager:
 
             config = load_frpc_toml()
             if not config:
-                messagebox.showerror("错误", "无法读取配置文件", parent=dialog)
+                messagebox.showerror("错误", self._config_error_text(), parent=dialog)
                 dialog.destroy()
                 return
 

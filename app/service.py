@@ -51,7 +51,13 @@ from .util import (
     center_window,
     ensure_log_dir,
 )
-from .config_api import check_frpc_service_status
+from .config_api import (
+    check_frpc_service_status,
+    get_remote_settings,
+    get_remote_target_display,
+    is_remote_mode,
+    test_remote_connection,
+)
 from .version import (
     APP_NAME,
     get_release_time_display,
@@ -106,6 +112,13 @@ class MainWindow:
         self._service_op_after_id = None
         self._service_op_id = 0
         self._service_op_kind = None
+
+        # 局域网远程管理状态
+        self._remote_connected = False
+        self._remote_connect_error = None
+        self._remote_manual_disconnect = False
+        self._remote_check_seq = 0
+        self._overview_gen = 0
 
         # 页面控件引用
         self.status_label = None
@@ -339,10 +352,13 @@ class MainWindow:
     def _update_sidebar_server(self):
         if self._side_server_text is None:
             return
-        config = load_frpc_toml() or {}
-        addr = config.get("server_addr") or "未配置服务器"
-        port = config.get("server_port") or ""
-        text = f"{addr}:{port}" if port else str(addr)
+        if is_remote_mode():
+            text = f"远程 · {get_remote_target_display()}"
+        else:
+            config = load_frpc_toml() or {}
+            addr = config.get("server_addr") or "未配置服务器"
+            port = config.get("server_port") or ""
+            text = f"{addr}:{port}" if port else str(addr)
         try:
             self._side_server_text.config(text=text)
         except tk.TclError:
@@ -386,9 +402,14 @@ class MainWindow:
         self.current_page = "status"
         self.update_menu_highlight(0)
 
-        page, actions = self._build_page(
-            "服务总览", "管理 FRPC 服务运行状态与基础连接信息"
-        )
+        if is_remote_mode():
+            page, actions = self._build_page(
+                "服务总览", "远程管理内网设备上的 FRPC 服务（通过 webServer 管理接口）"
+            )
+        else:
+            page, actions = self._build_page(
+                "服务总览", "管理 FRPC 服务运行状态与基础连接信息"
+            )
         version_pill = Pill(
             actions,
             text=get_version_display(),
@@ -529,7 +550,16 @@ class MainWindow:
         stop = self.stop_button
         if start is None or stop is None:
             return
+        # 文案随运行模式切换：本机为启动/停止服务，远程为连接/断开远程实例
+        if is_remote_mode():
+            start_text, start_icon = "连接远程", "globe"
+            stop_text, stop_icon = "断开连接", "x"
+        else:
+            start_text, start_icon = "启动服务", "play"
+            stop_text, stop_icon = "停止服务", "stop"
         try:
+            start.config(text=start_text, icon=start_icon)
+            stop.config(text=stop_text, icon=stop_icon)
             if mode in ("start", "start_disabled"):
                 stop.pack_forget()
                 start.config(state=tk.NORMAL if mode == "start" else tk.DISABLED)
@@ -1036,11 +1066,18 @@ class MainWindow:
             anchor="w",
         ).pack(fill=tk.X, pady=(0, 6))
 
-        tips = [
-            ("check", "启动服务后即可管理代理规则"),
-            ("check", "代理修改会热重载，无需重启服务"),
-            ("check", "连接异常时可查看运行日志排查"),
-        ]
+        if is_remote_mode():
+            tips = [
+                ("check", "局域网管理无需在本机运行 frpc.exe"),
+                ("check", "代理修改会写入远程配置并热重载"),
+                ("check", "连接异常时请检查目标 IP、端口与访问凭证"),
+            ]
+        else:
+            tips = [
+                ("check", "启动服务后即可管理代理规则"),
+                ("check", "代理修改会热重载，无需重启服务"),
+                ("check", "连接异常时可查看运行日志排查"),
+            ]
         for icon, text in tips:
             row = tk.Frame(body, bg=COLORS["surface"])
             row.pack(fill=tk.X, pady=2)
@@ -1094,10 +1131,25 @@ class MainWindow:
         )
         self.settings_quick_button.pack(fill=tk.X)
 
+    def _apply_overview_values(self, values):
+        """把概览数值写入四宫格标签并做省略适配"""
+        for key, value in values.items():
+            label = self._ov_labels.get(key)
+            if label is not None:
+                try:
+                    label._full_text = value
+                    self._fit_ellipsis(label, label.winfo_width())
+                except tk.TclError:
+                    pass
+
     def _refresh_overview(self):
         """刷新连接概览卡片与侧栏服务器地址"""
         if not self._ov_labels:
             return
+        if is_remote_mode():
+            self._refresh_overview_remote()
+            return
+
         config = load_frpc_toml() or {}
         server_addr = config.get("server_addr")
         server_port = config.get("server_port")
@@ -1111,20 +1163,55 @@ class MainWindow:
         proxies = config.get("proxies") or []
         log_level = str(config.get("log_level") or "info").upper()
 
-        values = {
+        self._apply_overview_values({
             "server": server_text,
             "web": f"{web_addr}:{web_port}",
             "proxies": f"{len(proxies)} 条规则",
             "log": log_level,
-        }
-        for key, value in values.items():
-            label = self._ov_labels.get(key)
-            if label is not None:
-                try:
-                    label._full_text = value
-                    self._fit_ellipsis(label, label.winfo_width())
-                except tk.TclError:
-                    pass
+        })
+
+    def _refresh_overview_remote(self):
+        """远程模式：先显示连接目标，再在后台读取远程配置补齐服务端信息"""
+        remote = get_remote_settings()
+        target = f"{remote['host']}:{remote['port']}" if remote['host'] else "未配置"
+        self._apply_overview_values({
+            "server": "—",
+            "web": target,
+            "proxies": "—",
+            "log": "—",
+        })
+        if not self._remote_connected:
+            return
+        self._overview_gen += 1
+        generation = self._overview_gen
+
+        def worker():
+            config = load_frpc_toml() or {}
+            self._call_in_ui(lambda: self._apply_remote_overview(generation, config))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_remote_overview(self, generation, config):
+        """后台读取远程配置后回填概览（UI 线程）"""
+        if generation != self._overview_gen or not self._ov_labels:
+            return
+        if not config:
+            # 读取失败时保留占位符，避免把不可达实例误显示为「未配置 / 0 条规则」
+            return
+        server_addr = config.get("server_addr")
+        server_port = config.get("server_port")
+        server_text = (
+            f"{server_addr}:{server_port}"
+            if server_addr and server_port
+            else (str(server_addr) if server_addr else "未配置")
+        )
+        proxies = config.get("proxies") or []
+        log_level = str(config.get("log_level") or "info").upper()
+        self._apply_overview_values({
+            "server": server_text,
+            "proxies": f"{len(proxies)} 条规则",
+            "log": log_level,
+        })
 
     def _ellipsize(self, label, full, max_width):
         """按可用宽度截断文本并追加省略号"""
@@ -1168,12 +1255,28 @@ class MainWindow:
     def _on_settings_saved(self):
         self._refresh_overview()
         self._update_sidebar_server()
+        # 设置可能切换了运行模式或远程目标：重置状态并重新检测连接
+        self._remote_connected = False
+        self._remote_connect_error = None
+        self._remote_manual_disconnect = False
+        self._remote_check_seq += 1  # 使切换前的在途检测结果失效
+        self._last_known_running = None
+        if self.current_page == "proxy":
+            self.show_status_page()
+        elif self.current_page == "log":
+            self.show_log_page()
+        elif self.current_page == "status":
+            self.update_status_ui()
+        self.detect_existing_frpc_process_async()
 
     def show_proxy_page(self):
         """显示代理页面"""
-        # 检查服务是否已启动
+        # 检查服务是否已启动 / 远程是否已连接
         if not self.is_service_running():
-            messagebox.showwarning("提示", "请先启动 FRPC 服务")
+            if is_remote_mode():
+                messagebox.showwarning("提示", "请先连接远程实例")
+            else:
+                messagebox.showwarning("提示", "请先启动 FRPC 服务")
             self.show_status_page()
             return
 
@@ -1193,8 +1296,8 @@ class MainWindow:
 
     def show_settings_page(self):
         """显示设置窗口"""
-        # 检查服务是否正在运行
-        if self.is_service_running():
+        # 本机模式运行中不允许修改设置；远程模式随时可修改连接目标
+        if not is_remote_mode() and self.is_service_running():
             messagebox.showwarning("提示", "请先停止 FRPC 服务才能打开设置")
             return
 
@@ -1237,7 +1340,10 @@ class MainWindow:
         self._update_sidebar_status(title, tone)
 
     def is_service_running(self):
-        """检查服务是否正在运行"""
+        """检查服务是否正在运行（远程模式返回与远程实例的连接状态）"""
+        if is_remote_mode():
+            return bool(self._remote_connected)
+
         # 如果进程对象存在且正在运行
         if self.frpc_process is not None:
             if self.frpc_process.poll() is None:
@@ -1249,9 +1355,13 @@ class MainWindow:
         return status_code == 200
 
     def detect_existing_frpc_process_async(self):
-        """异步检测是否已有 frpc 进程在运行（在后台线程中执行）"""
+        """异步检测是否已有 frpc 进程在运行 / 远程实例是否可达（在后台线程中执行）"""
 
         def check_thread():
+            if is_remote_mode():
+                self._start_remote_check("startup")
+                return
+
             status_code = check_frpc_service_status()
             running = status_code == 200
             self._call_in_ui(
@@ -1260,6 +1370,40 @@ class MainWindow:
 
         thread = threading.Thread(target=check_thread, daemon=True)
         thread.start()
+
+    def _start_remote_check(self, source="monitor"):
+        """后台检测远程实例可达性；带序号以忽略过期结果"""
+        remote = get_remote_settings()
+        self._remote_check_seq += 1
+        seq = self._remote_check_seq
+
+        def worker():
+            result = test_remote_connection(
+                remote['host'], remote['port'], remote['user'], remote['password']
+            )
+            self._call_in_ui(lambda: self._on_remote_check_result(seq, result, source))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_remote_check_result(self, seq, result, source):
+        """仅接受最新一次检测的结果（UI 线程）"""
+        if seq != self._remote_check_seq:
+            return
+        self._on_remote_monitor(result, source=source)
+
+    def _on_remote_monitor(self, result, source="monitor"):
+        """处理远程可达性检测结果（UI 线程）"""
+        if self._is_operation_in_progress():
+            return
+        # 用户主动断开后，后台监听不再自动重连，等待手动点击「连接远程」
+        if self._remote_manual_disconnect and source != "startup":
+            return
+        ok = bool(result.get("ok"))
+        self._remote_connected = ok
+        self._remote_connect_error = None if ok else result.get("message")
+        self._apply_monitored_service_state(ok, source=f"remote_{source}")
+        if ok and self.current_page == "status":
+            self._refresh_overview()
 
     def _call_in_ui(self, callback):
         """从后台线程投递 UI 回调；窗口已销毁时静默忽略"""
@@ -1308,6 +1452,12 @@ class MainWindow:
         if self._is_operation_in_progress():
             return
 
+        if is_remote_mode():
+            if self._remote_manual_disconnect:
+                return
+            self._start_remote_check("monitor")
+            return
+
         if self.frpc_process is not None:
             if self.frpc_process.poll() is None:
                 self._apply_monitored_service_state(True, source="owned")
@@ -1343,7 +1493,12 @@ class MainWindow:
         elif not running and self.current_page == "proxy":
             self.show_status_page()
 
-        if running and source == "startup" and self.frpc_process is None:
+        if (
+            running
+            and source == "startup"
+            and self.frpc_process is None
+            and not is_remote_mode()
+        ):
             self._update_ui_for_external_process()
 
     def _update_ui_for_external_process(self):
@@ -1366,20 +1521,25 @@ class MainWindow:
             proxy_button.set_enabled(self.is_service_running())
 
     def update_settings_menu_state(self):
-        """更新设置菜单按钮的启用/禁用状态"""
+        """更新设置菜单按钮的启用/禁用状态（远程模式随时可修改连接配置）"""
+        allow_settings = is_remote_mode() or not self.is_service_running()
         if len(self.menu_buttons) > 3:
             settings_button = self.menu_buttons[3]
-            settings_button.set_enabled(not self.is_service_running())
+            settings_button.set_enabled(allow_settings)
         quick_btn = getattr(self, "settings_quick_button", None)
         if quick_btn is not None:
             try:
-                quick_btn.config(state=tk.DISABLED if self.is_service_running() else tk.NORMAL)
+                quick_btn.config(state=tk.NORMAL if allow_settings else tk.DISABLED)
             except tk.TclError:
                 pass
 
     def update_status_ui(self):
         """根据实际服务状态更新状态页面的 UI"""
         if self.status_label is None:
+            return
+
+        if is_remote_mode():
+            self._update_remote_status_ui()
             return
 
         if self.frpc_process is not None and self.frpc_process.poll() is None:
@@ -1397,6 +1557,27 @@ class MainWindow:
         else:
             self._set_status_view(
                 "服务未启动", "配置完成后即可启动服务，开始内网穿透。", "muted"
+            )
+            self._show_action_button("start")
+
+    def _update_remote_status_ui(self):
+        """远程管理模式下更新状态视图"""
+        target = get_remote_target_display()
+        if self._remote_connected:
+            self._set_status_view(
+                "远程已连接",
+                f"已连接 {target}，可以管理远程实例的代理规则。",
+                "success",
+            )
+            self._show_action_button("stop")
+        elif self._remote_connect_error:
+            self._set_status_view("连接失败", self._remote_connect_error, "danger")
+            self._show_action_button("start")
+        else:
+            self._set_status_view(
+                "远程未连接",
+                f"点击「连接远程」建立与 {target} 的管理连接。",
+                "muted",
             )
             self._show_action_button("start")
 
@@ -1513,6 +1694,13 @@ class MainWindow:
             messagebox.showerror("错误", "启动 FRPC 服务失败：操作超时（超过 10 秒）")
             return
 
+        if kind == "connect":
+            self._remote_connected = False
+            self._remote_connect_error = "连接超时，请检查目标 IP、端口与网络"
+            self._restore_ui_after_op(False)
+            messagebox.showerror("错误", "连接远程实例超时（超过 10 秒）")
+            return
+
         # stop 超时：强制结束进程并恢复为已停止
         self._terminate_frpc_process(timeout=1)
         self._restore_ui_after_op(False)
@@ -1526,8 +1714,78 @@ class MainWindow:
             )
         messagebox.showerror("错误", "停止 FRPC 服务失败：操作超时（超过 10 秒）")
 
+    # ------------------------------------------------------------------
+    # 远程连接管理（局域网管理）
+    # ------------------------------------------------------------------
+    def connect_remote(self):
+        """连接局域网内其他设备的 frpc 管理面板"""
+        remote = get_remote_settings()
+        host = remote['host']
+        if not host:
+            if messagebox.askyesno(
+                "未配置远程目标",
+                "尚未配置局域网管理目标。\n是否打开设置填写目标 IP、端口与访问凭证？",
+            ):
+                self.show_settings_page()
+            return
+
+        target = f"{host}:{remote['port']}"
+        self._remote_manual_disconnect = False
+        self._remote_check_seq += 1  # 使旧的监听结果失效
+        self.show_loading("正在连接远程实例...")
+        if self.current_page == "status":
+            self._set_status_view("正在连接", f"正在连接 {target} ...", "primary")
+        op_id = self._begin_service_op("connect")
+
+        def worker():
+            result = test_remote_connection(
+                host, remote['port'], remote['user'], remote['password']
+            )
+            self._call_in_ui(lambda r=result: self._on_remote_connect_done(r, op_id))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_remote_connect_done(self, result, op_id=None):
+        """远程连接结果回调（UI 线程）"""
+        if op_id is not None and not self._finish_service_op(op_id):
+            return
+        self.hide_loading()
+        ok = bool(result.get("ok"))
+        self._remote_connected = ok
+        self._remote_connect_error = None if ok else result.get("message")
+        self._last_known_running = ok
+        if self.current_page == "status":
+            self.update_status_ui()
+        self.update_proxy_menu_state()
+        self.update_settings_menu_state()
+        if ok:
+            if self.current_page == "status":
+                self._refresh_overview()
+            self.toast("已连接远程实例")
+        else:
+            messagebox.showerror("连接失败", result.get("message") or "无法连接远程实例")
+
+    def disconnect_remote(self):
+        """断开与远程实例的管理连接（不会停止远程 frpc 进程）"""
+        self._remote_manual_disconnect = True
+        self._remote_check_seq += 1  # 使在途监听结果失效
+        self._remote_connected = False
+        self._remote_connect_error = None
+        self._last_known_running = False
+        if self.current_page == "proxy":
+            self.show_status_page()
+        elif self.current_page == "status":
+            self.update_status_ui()
+        self.update_proxy_menu_state()
+        self.update_settings_menu_state()
+        self.toast("已断开远程连接（远程 frpc 仍在运行）", "info")
+
     def start_frpc(self):
-        """启动 FRPC 服务"""
+        """启动 FRPC 服务（远程模式下改为连接远程实例）"""
+        if is_remote_mode():
+            self.connect_remote()
+            return
+
         if not os.path.exists(FRPC_TOML_FILE):
             messagebox.showerror("错误", f"未找到 {FRPC_TOML_DISPLAY} 配置文件")
             return
@@ -1641,7 +1899,11 @@ class MainWindow:
         messagebox.showerror("错误", f"启动 FRPC 服务失败：{error_msg}")
 
     def stop_frpc(self):
-        """停止 FRPC 服务"""
+        """停止 FRPC 服务（远程模式下改为断开远程连接）"""
+        if is_remote_mode():
+            self.disconnect_remote()
+            return
+
         if self.frpc_process is None:
             status_code = check_frpc_service_status()
             if status_code == 200:

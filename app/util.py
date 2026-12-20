@@ -203,6 +203,42 @@ def validate_server_address(address):
     return False
 
 
+def validate_remote_host(host):
+    """
+    验证远程管理目标地址（IPv4 或主机名/域名）
+    与服务器地址校验不同，允许内网单标签主机名（如 nas、frpc-server）
+
+    参数:
+        host: 目标主机字符串
+
+    返回:
+        bool: 是否为有效的目标主机
+    """
+    if not host or not isinstance(host, str):
+        return False
+
+    host = host.strip()
+    if not host or len(host) > 253:
+        return False
+
+    if validate_ip_address(host):
+        return True
+
+    if host.startswith('-') or host.endswith('-'):
+        return False
+    if host.startswith('.') or host.endswith('.'):
+        return False
+
+    pattern = r'^[A-Za-z0-9]([A-Za-z0-9\-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9\-]{0,61}[A-Za-z0-9])?)*$'
+    if not re.match(pattern, host):
+        return False
+
+    for label in host.split('.'):
+        if not label or len(label) > 63:
+            return False
+    return True
+
+
 def validate_port(port, min_port=1, max_port=65535):
     """
     验证端口号是否在有效范围内

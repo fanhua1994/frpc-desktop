@@ -3,6 +3,7 @@ import re
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+from .config_api import is_remote_mode
 from .theme import (
     COLORS,
     FONT_BODY,
@@ -38,12 +39,14 @@ class LogManager:
         self._seg = None
         self._auto_toggle = None
         self._flash_label = None
+        self._remote_mode = False
         ensure_log_dir()
 
     # ------------------------------------------------------------------
     def show_log_page(self):
         """显示日志页面"""
         self.clear_log_page()
+        self._remote_mode = is_remote_mode()
 
         page = tk.Frame(self.content_frame, bg=COLORS["bg"])
         page.pack(fill=tk.BOTH, expand=True, padx=28, pady=(22, 24))
@@ -63,7 +66,11 @@ class LogManager:
         ).pack(anchor=tk.W)
         tk.Label(
             title_box,
-            text=f"实时查看 {LOG_FILE_TOML} 的运行输出",
+            text=(
+                "局域网管理模式：运行日志保存在远程设备本地"
+                if self._remote_mode
+                else f"实时查看 {LOG_FILE_TOML} 的运行输出"
+            ),
             font=FONT_SMALL,
             bg=COLORS["bg"],
             fg=COLORS["muted"],
@@ -81,55 +88,57 @@ class LogManager:
             surface=COLORS["bg"],
             command=lambda: self._render(force=True),
         ).pack(side=tk.RIGHT, padx=(8, 0))
-        Button(
-            actions,
-            text="清空",
-            icon="trash",
-            style="secondary",
-            size="md",
-            surface=COLORS["bg"],
-            command=self.clear_log,
-        ).pack(side=tk.RIGHT)
+        if not self._remote_mode:
+            Button(
+                actions,
+                text="清空",
+                icon="trash",
+                style="secondary",
+                size="md",
+                surface=COLORS["bg"],
+                command=self.clear_log,
+            ).pack(side=tk.RIGHT)
 
-        # 工具栏：级别筛选 + 自动滚动 + 行数
-        toolbar = tk.Frame(page, bg=COLORS["bg"])
-        toolbar.pack(fill=tk.X, pady=(16, 0))
+        # 工具栏：级别筛选 + 自动滚动 + 行数（远程模式不读取本地日志，隐藏工具栏）
+        if not self._remote_mode:
+            toolbar = tk.Frame(page, bg=COLORS["bg"])
+            toolbar.pack(fill=tk.X, pady=(16, 0))
 
-        self._seg = Segmented(
-            toolbar,
-            ["全部", "信息", "警告", "错误"],
-            index=0,
-            surface=COLORS["bg"],
-            command=self._on_filter_change,
-            height=34,
-            min_item=72,
-        )
-        self._seg.pack(side=tk.LEFT)
+            self._seg = Segmented(
+                toolbar,
+                ["全部", "信息", "警告", "错误"],
+                index=0,
+                surface=COLORS["bg"],
+                command=self._on_filter_change,
+                height=34,
+                min_item=72,
+            )
+            self._seg.pack(side=tk.LEFT)
 
-        self._count_label = tk.Label(
-            toolbar,
-            text="共 0 行",
-            font=FONT_SMALL,
-            bg=COLORS["bg"],
-            fg=COLORS["muted"],
-        )
-        self._count_label.pack(side=tk.RIGHT)
+            self._count_label = tk.Label(
+                toolbar,
+                text="共 0 行",
+                font=FONT_SMALL,
+                bg=COLORS["bg"],
+                fg=COLORS["muted"],
+            )
+            self._count_label.pack(side=tk.RIGHT)
 
-        tk.Label(
-            toolbar,
-            text="自动滚动",
-            font=FONT_SMALL,
-            bg=COLORS["bg"],
-            fg=COLORS["text_secondary"],
-        ).pack(side=tk.RIGHT, padx=(0, 8))
+            tk.Label(
+                toolbar,
+                text="自动滚动",
+                font=FONT_SMALL,
+                bg=COLORS["bg"],
+                fg=COLORS["text_secondary"],
+            ).pack(side=tk.RIGHT, padx=(0, 8))
 
-        self._auto_toggle = ToggleSwitch(
-            toolbar,
-            value=True,
-            surface=COLORS["bg"],
-            command=self._on_auto_scroll_change,
-        )
-        self._auto_toggle.pack(side=tk.RIGHT, padx=(0, 18))
+            self._auto_toggle = ToggleSwitch(
+                toolbar,
+                value=True,
+                surface=COLORS["bg"],
+                command=self._on_auto_scroll_change,
+            )
+            self._auto_toggle.pack(side=tk.RIGHT, padx=(0, 18))
 
         # 控制台卡片
         console = Card(
@@ -164,7 +173,7 @@ class LogManager:
 
         tk.Label(
             top_bar,
-            text="自动刷新 · 每 2 秒",
+            text="远程模式" if self._remote_mode else "自动刷新 · 每 2 秒",
             font=FONT_TINY,
             bg=COLORS["console_bg"],
             fg=COLORS["console_muted"],
@@ -267,6 +276,20 @@ class LogManager:
         """渲染日志内容（仅在内容/筛选变化时重绘）"""
         if self.log_text is None:
             return
+
+        if self._remote_mode:
+            notice = (
+                "当前为「局域网管理」模式\n"
+                "运行日志保存在远程设备的本地磁盘（frpc.log），无法通过管理接口读取。\n"
+                "请在远程设备上查看日志，或在「设置 → 连接方式」中切换为「本机运行」。"
+            )
+            key = ("remote", notice)
+            if not force and key == self._last_render_key:
+                return
+            self._last_render_key = key
+            self._write_lines([], notice)
+            return
+
         try:
             content = self._read_log_content()
         except Exception as e:
@@ -356,6 +379,9 @@ class LogManager:
 
     def clear_log(self):
         """清空日志文件"""
+        if self._remote_mode:
+            messagebox.showwarning("提示", "局域网管理模式下无法清空远程设备上的日志文件")
+            return
         if not messagebox.askyesno("确认", "确定要清空日志文件吗？此操作不可恢复。"):
             return
         try:
@@ -376,7 +402,7 @@ class LogManager:
         self._tick()
 
     def _tick(self):
-        if self.log_text is None:
+        if self.log_text is None or self._remote_mode:
             return
         self._render(force=False)
         try:
